@@ -1,0 +1,6 @@
+logs/
+*.pyc
+__pycache__/
+state.json
+usage.json
+queue.jsonl

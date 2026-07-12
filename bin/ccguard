@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""
+ccguard - autonomous 5-hour usage-limit guard for Claude Code.
+
+Watches the real server-side rate limit (GET /api/oauth/usage), pauses ALL
+Claude Code activity at a threshold (default 95%), and automatically resumes
+when the 5-hour window rolls. No human in the loop.
+
+Sensor  : this daemon (zero token cost; a plain GET, not a model call)
+Actuator: hooks that read state.json only (no network, ~2ms)
+
+Design rule: EVERYTHING FAILS OPEN. If we cannot read usage, we do not trip.
+If the state file is missing or corrupt, hooks allow. A guard that fails
+closed would lock you out of your own CLI at 3am.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path(os.environ.get("CCGUARD_HOME", Path.home() / ".ccguard"))
+CONFIG = HOME / "config.json"
+STATE = HOME / "state.json"
+USAGE = HOME / "usage.json"
+QUEUE = HOME / "queue.jsonl"
+LOGS = HOME / "logs"
+LOG = LOGS / "ccguard.log"
+
+API_BASE = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/")
+USAGE_PATH = "/api/oauth/usage"
+OAUTH_BETA = "oauth-2025-04-20"
+
+DEFAULTS = {
+    # Trip when the 5h window reaches this percent. The gap to 100 is the
+    # drain budget for agents already in flight.
+    "threshold_pct": 95.0,
+    # Also guard the weekly window (set null to ignore).
+    "seven_day_threshold_pct": 98.0,
+    # Consider the window rolled once utilization falls back under this.
+    "resume_below_pct": 80.0,
+    # Extra seconds to wait past resets_at before resuming.
+    "resume_buffer_sec": 90,
+    "resume": {
+        # off    = just unpause, run nothing
+        # notify = unpause + notify, leave the queue for you
+        # rerun  = unpause + re-run queued work headlessly (full autonomy)
+        "mode": "rerun",
+        "claude_args": ["--dangerously-skip-permissions"],
+        # Which entrypoints to re-run. Interactive prompts are NOT re-run by
+        # default: you were at the keyboard, you can retype. Headless jobs
+        # (cron, launchd, SDK) are the ones that must survive the night.
+        "rerun_entrypoints": ["sdk-cli", "sdk-py", "sdk-ts", "claude-code-github-action"],
+        "max_items": 25,
+        "stagger_sec": 20,
+        # A job that cannot finish inside one 5h window would otherwise be
+        # restarted every window forever. After this many tries, drop it and log.
+        "max_attempts": 3,
+    },
+    # Optional scripts. on_pause runs at trip, on_resume runs at reset.
+    # Use these to stop/start your own workers, LaunchAgents, docker, etc.
+    "on_pause": "",
+    "on_resume": "",
+    "notify": True,
+}
+
+
+# ---------------------------------------------------------------- utilities
+
+def now() -> float:
+    return time.time()
+
+
+def iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def human(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().strftime("%a %H:%M %Z")
+
+
+def log(msg: str) -> None:
+    LOGS.mkdir(parents=True, exist_ok=True)
+    line = f"[{iso(now())}] {msg}"
+    with LOG.open("a") as fh:
+        fh.write(line + "\n")
+    if os.environ.get("CCGUARD_VERBOSE"):
+        print(line, file=sys.stderr)
+
+
+def write_atomic(path: Path, data: dict) -> None:
+    """Hooks read state.json constantly. They must never see a partial file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def load_json(path: Path, fallback):
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return fallback
+
+
+def load_config() -> dict:
+    cfg = json.loads(json.dumps(DEFAULTS))
+    user = load_json(CONFIG, {})
+    for k, v in user.items():
+        if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+            cfg[k].update(v)
+        else:
+            cfg[k] = v
+    return cfg
+
+
+def load_state() -> dict:
+    return load_json(STATE, {"state": "armed"})
+
+
+def notify(cfg: dict, title: str, msg: str) -> None:
+    if not cfg.get("notify"):
+        return
+    try:
+        if platform.system() == "Darwin":
+            subprocess.run(
+                ["osascript", "-e",
+                 f'display notification {json.dumps(msg)} with title {json.dumps(title)}'],
+                check=False, capture_output=True, timeout=10,
+            )
+        elif shutil.which("notify-send"):
+            subprocess.run(["notify-send", title, msg], check=False, timeout=10)
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ sensing
+
+def _oauth_token() -> str | None:
+    """Read Claude Code's OAuth token from wherever it lives.
+
+    The token is used in-process for one HTTPS GET and is never logged, never
+    printed, and never placed on a command line (argv is world-readable via ps).
+    """
+    blob = None
+    if platform.system() == "Darwin":
+        try:
+            r = subprocess.run(
+                ["security", "find-generic-password", "-s", "Claude Code-credentials",
+                 "-a", os.environ.get("USER", ""), "-w"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if r.returncode == 0:
+                blob = r.stdout.strip()
+        except Exception:
+            pass
+    if not blob:
+        for p in (Path.home() / ".claude" / ".credentials.json",
+                  Path.home() / ".config" / "claude" / ".credentials.json"):
+            if p.is_file():
+                blob = p.read_text()
+                break
+    if not blob:
+        return None
+    try:
+        d = json.loads(blob)
+    except Exception:
+        return None
+    return (d.get("claudeAiOauth") or {}).get("accessToken") or d.get("accessToken")
+
+
+def _norm_ts(v) -> float | None:
+    """resets_at is an ISO-8601 string from /api/oauth/usage:
+        "2026-07-13T03:30:00.252615+00:00"
+    but a unix number in the statusLine payload (Claude Code reads it off the
+    anthropic-ratelimit-unified-*-reset header, which is epoch seconds).
+    Accept both, or we would pause and never wake up."""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        f = float(v)
+        if f > 1e12:  # milliseconds
+            f /= 1000.0
+        return f if f > 0 else None
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def _norm_pct(v) -> float | None:
+    """Percent, 0-100. NEVER rescale.
+
+    The raw anthropic-ratelimit-unified-*-utilization HEADER is a fraction
+    (0-1) -- which is why Claude Code multiplies it by 100 to build the
+    statusline payload. But the two surfaces we actually read are already
+    percentages:
+        /api/oauth/usage  ->  "utilization": 7.0   (percent)
+        statusLine payload ->  "used_percentage": 7.0   (percent)
+    A "rescale anything <= 1.0" heuristic looks harmless and is a landmine: a
+    genuine 1.0% reading would become 100% and trip the guard on an idle
+    machine. Verified against the live payload; do not add one back."""
+    try:
+        return round(float(v), 2)
+    except (TypeError, ValueError):
+        return None
+
+
+# The limits[] array names its windows unambiguously; the top-level keys are
+# the higher-precision floats. Read both, prefer the float.
+_KIND_MAP = {"session": "five_hour", "weekly_all": "seven_day"}
+
+
+def _parse_usage(payload: dict) -> dict:
+    out: dict = {}
+    for lim in payload.get("limits") or []:
+        key = _KIND_MAP.get(lim.get("kind"))
+        if not key or key in out:
+            continue
+        pct = _norm_pct(lim.get("percent"))
+        if pct is None:
+            continue
+        out[key] = {"used_pct": pct, "resets_at": _norm_ts(lim.get("resets_at"))}
+
+    for key in ("five_hour", "seven_day"):
+        w = payload.get(key)
+        if not isinstance(w, dict):
+            continue
+        pct = _norm_pct(w.get("utilization", w.get("used_percentage")))
+        if pct is None:
+            continue
+        ts = _norm_ts(w.get("resets_at"))
+        if key in out:
+            out[key]["used_pct"] = pct
+            out[key]["resets_at"] = out[key].get("resets_at") or ts
+        else:
+            out[key] = {"used_pct": pct, "resets_at": ts}
+    return out
+
+
+def fetch_usage() -> dict | None:
+    """Authoritative: the same endpoint Claude Code's /usage command calls.
+    This is a plain GET. It consumes ZERO tokens and does not touch the limit."""
+    tok = _oauth_token()
+    if not tok:
+        log("sense: no oauth token available")
+        return None
+    req = urllib.request.Request(
+        API_BASE + USAGE_PATH,
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json",
+            "anthropic-beta": OAUTH_BETA,
+            "User-Agent": "ccguard/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        log(f"sense: HTTP {e.code} from {USAGE_PATH}")
+        return None
+    except Exception as e:
+        log(f"sense: {type(e).__name__}: {e}")
+        return None
+    parsed = _parse_usage(body)
+    if not parsed:
+        log(f"sense: unrecognized payload keys={list(body)[:8]}")
+        return None
+    parsed["source"] = "api"
+    parsed["fetched_at"] = now()
+    return parsed
+
+
+def cached_usage(max_age_sec: int = 900) -> dict | None:
+    """Free fallback: the statusline wrapper writes live rate limits here,
+    harvested from response headers Claude Code already received."""
+    u = load_json(USAGE, None)
+    if not u:
+        return None
+    if now() - float(u.get("fetched_at", 0)) > max_age_sec:
+        return None
+    return u
+
+
+def read_usage() -> dict | None:
+    return fetch_usage() or cached_usage()
+
+
+# ------------------------------------------------------------------ actions
+
+def _run_hook_script(path: str, env: dict) -> None:
+    if not path:
+        return
+    try:
+        subprocess.run(["/bin/sh", "-c", path], env={**os.environ, **env},
+                       check=False, timeout=120, capture_output=True)
+        log(f"ran hook script: {path}")
+    except Exception as e:
+        log(f"hook script failed ({path}): {e}")
+
+
+def do_trip(cfg: dict, limit: str, window: dict, usage: dict, forced: bool = False) -> None:
+    resets_at = window.get("resets_at") or (now() + 5 * 3600)
+    st = {
+        "state": "tripped",
+        "limit": limit,
+        "utilization_pct": window["used_pct"],
+        "threshold_pct": cfg["threshold_pct"],
+        "forced": forced,
+        "tripped_at": now(),
+        "tripped_at_human": human(now()),
+        "resets_at": resets_at,
+        "resets_at_human": human(resets_at),
+    }
+    write_atomic(STATE, st)
+    # Log honestly. A forced trip that logs itself as "8.0% >= 95.0%" is a lie,
+    # and the log is the only thing you have at 3am.
+    if forced:
+        log(f"TRIP (forced, manual) {limit} at {window['used_pct']}%; "
+            f"resume at {human(resets_at)}")
+    else:
+        log(f"TRIP {limit} at {window['used_pct']}% >= {cfg['threshold_pct']}%; "
+            f"resume at {human(resets_at)}")
+    notify(cfg, "ccguard: paused",
+           f"{limit.replace('_',' ')} at {window['used_pct']:.0f}%. "
+           f"Auto-resume {human(resets_at)}.")
+    _run_hook_script(cfg.get("on_pause", ""), {
+        "CCGUARD_EVENT": "pause",
+        "CCGUARD_LIMIT": limit,
+        "CCGUARD_UTILIZATION": str(window["used_pct"]),
+        "CCGUARD_RESETS_AT": str(int(resets_at)),
+    })
+
+
+def do_resume(cfg: dict, st: dict, reason: str) -> None:
+    write_atomic(STATE, {"state": "armed", "resumed_at": now(),
+                         "resumed_at_human": human(now()), "resume_reason": reason})
+    log(f"RESUME ({reason})")
+    _run_hook_script(cfg.get("on_resume", ""), {
+        "CCGUARD_EVENT": "resume", "CCGUARD_REASON": reason,
+    })
+    n = drain_queue(cfg)
+    notify(cfg, "ccguard: resumed",
+           f"Usage window rolled. {n} queued job(s) restarted." if n
+           else "Usage window rolled. Activity unblocked.")
+
+
+def drain_queue(cfg: dict) -> int:
+    """Re-launch work that was blocked while paused. Detached, logged."""
+    rc = cfg.get("resume", {})
+    mode = rc.get("mode", "rerun")
+    if not QUEUE.exists():
+        return 0
+
+    items = []
+    for line in QUEUE.read_text().splitlines():
+        line = line.strip()
+        if line:
+            try:
+                items.append(json.loads(line))
+            except Exception:
+                pass
+
+    # Archive first so a crash mid-drain can never re-run anything twice.
+    LOGS.mkdir(parents=True, exist_ok=True)
+    QUEUE.replace(LOGS / f"queue-{int(now())}.jsonl")
+
+    if mode == "off" or not items:
+        return 0
+    if mode == "notify":
+        log(f"resume: {len(items)} queued item(s) left for you (mode=notify)")
+        return len(items)
+
+    max_attempts = rc.get("max_attempts", 3)
+
+    eligible, skipped_interactive, exhausted = [], 0, 0
+    for i in items:
+        if i.get("entrypoint", "unknown") not in rc.get("rerun_entrypoints", []):
+            skipped_interactive += 1
+            continue
+        # A job too big to finish inside one 5h window would otherwise ping-pong
+        # forever: run -> 95% -> blocked -> requeued -> run -> ... never finishing,
+        # and paying the startup cost every window. Cap it and say so out loud.
+        if int(i.get("attempts", 0)) >= max_attempts:
+            exhausted += 1
+            continue
+        eligible.append(i)
+
+    dropped_over_cap = max(0, len(eligible) - rc.get("max_items", 25))
+    eligible = eligible[: rc.get("max_items", 25)]
+
+    if skipped_interactive:
+        log(f"resume: skipped {skipped_interactive} interactive item(s) "
+            f"(a human was at the keyboard; not auto-rerunning those)")
+    if exhausted:
+        log(f"resume: DROPPED {exhausted} item(s) that hit max_attempts="
+            f"{max_attempts} -- they cannot finish inside one window. Needs a human.")
+    if dropped_over_cap:
+        log(f"resume: DROPPED {dropped_over_cap} item(s) over max_items cap")
+
+    # launchd/cron give us a minimal PATH, so which() is not trustworthy here.
+    # install.sh records the resolved path at install time.
+    claude = cfg.get("claude_bin") or shutil.which("claude") or "claude"
+    launched = 0
+    for i, item in enumerate(eligible):
+        prompt = item.get("prompt", "").strip()
+        cwd = item.get("cwd") or str(Path.home())
+        if not prompt or not Path(cwd).is_dir():
+            continue
+        out = LOGS / f"resume-{int(now())}-{i}.log"
+        cmd = [claude, "-p", *rc.get("claude_args", []), prompt]
+        attempt = int(item.get("attempts", 0)) + 1
+        try:
+            with out.open("w") as fh:
+                subprocess.Popen(
+                    cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+                    stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
+                    # Threaded through so that if this run is blocked again, the
+                    # prompt hook records attempt N+1 instead of starting over.
+                    env={**os.environ, "CCGUARD_ATTEMPT": str(attempt)},
+                )
+            launched += 1
+            log(f"resume: relaunched (attempt {attempt}/{max_attempts}) in {cwd}: "
+                f"{prompt[:70]!r} -> {out.name}")
+            time.sleep(rc.get("stagger_sec", 20) if i < len(eligible) - 1 else 0)
+        except Exception as e:
+            log(f"resume: relaunch failed: {e}")
+    return launched
+
+
+# --------------------------------------------------------------------- tick
+
+def tick(cfg: dict) -> None:
+    st = load_state()
+    usage = read_usage()
+    if usage:
+        write_atomic(USAGE, usage)
+
+    if st.get("state") == "tripped":
+        resets_at = st.get("resets_at") or (st.get("tripped_at", now()) + 5 * 3600)
+
+        # Ground truth: the window rolled if utilization actually collapsed.
+        # Two guards on this:
+        #   - dwell: never resume within 60s of tripping, so a single bad
+        #     reading cannot flap us straight back on.
+        #   - forced: an operator who ran `ccguard trip` wants a hold, not a
+        #     suggestion. Only the clock or `ccguard resume` clears that.
+        dwelled = (now() - float(st.get("tripped_at", 0))) > 60
+        if usage and dwelled and not st.get("forced"):
+            w = usage.get(st.get("limit", "five_hour"))
+            if w and w["used_pct"] < cfg["resume_below_pct"]:
+                do_resume(cfg, st, f"utilization fell to {w['used_pct']}%")
+                return
+
+        # Backstop: wall clock. Survives the OAuth token going stale overnight,
+        # an API outage, or anything else that blinds the sensor.
+        if now() >= resets_at + cfg["resume_buffer_sec"]:
+            do_resume(cfg, st, "reset time reached")
+        return
+
+    # Armed. Fail open: no reading means no trip.
+    if not usage:
+        return
+
+    checks = [("five_hour", cfg.get("threshold_pct"))]
+    if cfg.get("seven_day_threshold_pct"):
+        checks.append(("seven_day", cfg["seven_day_threshold_pct"]))
+    for limit, thresh in checks:
+        w = usage.get(limit)
+        if w and thresh and w["used_pct"] >= thresh:
+            do_trip(cfg, limit, w, usage)
+            return
+
+
+# --------------------------------------------------------------------- CLI
+
+def cmd_status(cfg, args) -> int:
+    st = load_state()
+    usage = read_usage() if not args.no_fetch else cached_usage(10 ** 9)
+    if args.json:
+        print(json.dumps({"state": st, "usage": usage, "config": cfg}, indent=2, default=str))
+        return 0
+
+    tripped = st.get("state") == "tripped"
+    print(f"  ccguard   {'PAUSED' if tripped else 'armed'}")
+    if not usage:
+        print("  usage     unavailable (guard is failing open; nothing will be blocked)")
+        return 0
+    for limit in ("five_hour", "seven_day"):
+        w = usage.get(limit)
+        if not w:
+            continue
+        pct = w["used_pct"]
+        thresh = cfg["threshold_pct"] if limit == "five_hour" else cfg.get("seven_day_threshold_pct")
+        filled = min(20, int(pct / 5))
+        bar = "█" * filled + "░" * (20 - filled)
+        reset = f"resets {human(w['resets_at'])}" if w.get("resets_at") else "reset unknown"
+        flag = "  <-- OVER" if thresh and pct >= thresh else ""
+        print(f"  {limit:<9} [{bar}] {pct:5.1f}%  (trip {thresh}%)  {reset}{flag}")
+    print(f"  source    {usage.get('source', 'cache')}")
+    if tripped:
+        print(f"  paused    since {st.get('tripped_at_human')}  ->  auto-resume {st.get('resets_at_human')}")
+    q = len(QUEUE.read_text().splitlines()) if QUEUE.exists() else 0
+    if q:
+        print(f"  queued    {q} job(s) waiting for reset")
+    return 0
+
+
+def cmd_doctor(cfg, args) -> int:
+    ok = True
+
+    def chk(label, good, detail=""):
+        nonlocal ok
+        ok = ok and good
+        print(f"  [{'ok' if good else 'XX'}] {label}{'  ' + detail if detail else ''}")
+
+    print("ccguard doctor\n")
+    chk("home", HOME.is_dir(), str(HOME))
+    chk("config", CONFIG.is_file(), str(CONFIG))
+    tok = _oauth_token()
+    chk("oauth token readable", bool(tok), "(value never logged)" if tok else "cannot read credentials")
+    u = fetch_usage()
+    chk("usage endpoint", bool(u),
+        f"five_hour={u['five_hour']['used_pct']}%" if u and u.get("five_hour") else "no reading")
+
+    settings = Path.home() / ".claude" / "settings.json"
+    s = load_json(settings, {})
+    hooks = json.dumps(s.get("hooks", {}))
+    chk("PreToolUse hook installed", "ccguard-gate" in hooks)
+    chk("UserPromptSubmit hook installed", "ccguard-prompt" in hooks)
+    chk("statusLine sensor installed", "ccguard-statusline" in json.dumps(s.get("statusLine", {})))
+
+    if platform.system() == "Darwin":
+        r = subprocess.run(["launchctl", "list"], capture_output=True, text=True)
+        chk("daemon loaded (launchd)", "com.ccguard.daemon" in r.stdout)
+    st = load_state()
+    chk("state", True, st.get("state", "armed"))
+    print("\n" + ("All good." if ok else "Problems above. Re-run install.sh."))
+    return 0 if ok else 1
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="ccguard", description=__doc__.split("\n")[1])
+    sub = p.add_subparsers(dest="cmd")
+
+    sp = sub.add_parser("status", help="show usage + guard state")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--no-fetch", action="store_true", help="use cache only")
+
+    sub.add_parser("tick", help="one daemon iteration (called by launchd/cron)")
+    sub.add_parser("doctor", help="verify the install")
+    sub.add_parser("resume", help="force resume now")
+    tp = sub.add_parser("trip", help="force pause now (for testing)")
+    tp.add_argument("--reason", default="manual")
+    qp = sub.add_parser("queue", help="inspect the resume queue")
+    qp.add_argument("action", nargs="?", default="list", choices=["list", "clear", "drain"])
+
+    args = p.parse_args()
+    cfg = load_config()
+    HOME.mkdir(parents=True, exist_ok=True)
+
+    if args.cmd in (None, "status"):
+        if args.cmd is None:
+            args = argparse.Namespace(json=False, no_fetch=False)
+        return cmd_status(cfg, args)
+    if args.cmd == "tick":
+        tick(cfg)
+        return 0
+    if args.cmd == "doctor":
+        return cmd_doctor(cfg, args)
+    if args.cmd == "trip":
+        u = read_usage() or {}
+        w = u.get("five_hour") or {"used_pct": cfg["threshold_pct"], "resets_at": now() + 300}
+        do_trip(cfg, "five_hour", w, u, forced=True)
+        print(f"tripped (forced). auto-resume {human(w.get('resets_at') or now() + 300)}")
+        return 0
+    if args.cmd == "resume":
+        do_resume(cfg, load_state(), "manual")
+        print("resumed.")
+        return 0
+    if args.cmd == "queue":
+        if args.action == "clear":
+            QUEUE.unlink(missing_ok=True)
+            print("queue cleared.")
+        elif args.action == "drain":
+            print(f"relaunched {drain_queue(cfg)} job(s).")
+        else:
+            if not QUEUE.exists():
+                print("queue empty.")
+                return 0
+            for line in QUEUE.read_text().splitlines():
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                print(f"  [{d.get('entrypoint','?'):<8}] {d.get('cwd','?')}\n"
+                      f"      {d.get('prompt','')[:100]!r}")
+        return 0
+    p.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
