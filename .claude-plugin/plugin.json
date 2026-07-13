@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "ccguard",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Pauses all Claude Code activity before you hit the 5-hour usage limit, and automatically resumes when the window resets. No human in the loop.",
   "keywords": ["usage", "rate-limit", "quota", "automation", "unattended"],
   "license": "MIT"
