@@ -20,8 +20,12 @@ CLAUDE_BIN="$(command -v claude)"
 
 # ---------------------------------------------------------------- 1. files
 mkdir -p "$CCG/bin" "$CCG/logs"
+# The queue holds raw prompts and the resume logs hold full transcripts of runs
+# made with --dangerously-skip-permissions. That is not world-readable material.
+chmod 700 "$CCG"
 cp "$SRC/bin/ccguard" "$SRC/bin/ccguard-gate.sh" "$SRC/bin/ccguard-prompt.py" \
-   "$SRC/bin/ccguard-harvest.py" "$SRC/bin/ccguard-statusline.sh" "$CCG/bin/"
+   "$SRC/bin/ccguard-halt.py" "$SRC/bin/ccguard-harvest.py" \
+   "$SRC/bin/ccguard-statusline.sh" "$CCG/bin/"
 chmod +x "$CCG"/bin/*
 say "installed -> $CCG/bin"
 
@@ -48,7 +52,8 @@ json.dump({
     "notify": True,
 }, open(path, "w"), indent=2)
 PY
-  say "wrote $CCG/config.json (threshold 95%)"
+  chmod 600 "$CCG/config.json"
+  say "wrote config.json (threshold 95%)"
 else
   python3 - "$CCG/config.json" "$CLAUDE_BIN" <<'PY'
 import json, sys
@@ -60,7 +65,13 @@ PY
   say "kept existing config.json"
 fi
 
-echo '{"state": "armed"}' > "$CCG/state.json"
+# Do NOT clobber a live paused state on reinstall -- that would silently unblock
+# a machine that is deliberately paused, until the daemon noticed again.
+if [ ! -f "$CCG/state.json" ]; then
+  echo '{"state": "armed"}' > "$CCG/state.json"
+elif grep -q '"tripped"' "$CCG/state.json" 2>/dev/null; then
+  say "NOTE: ccguard is currently PAUSED; leaving that state intact"
+fi
 
 # ------------------------------------------------- 2. settings.json (merged)
 [ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
@@ -69,18 +80,23 @@ cp "$SETTINGS" "$BACKUP"
 say "backed up settings -> $(basename "$BACKUP")"
 
 python3 - "$SETTINGS" "$CCG" <<'PY'
-import json, sys
+import json, os, sys
 settings_path, ccg = sys.argv[1], sys.argv[2]
 s = json.load(open(settings_path))
 hooks = s.setdefault("hooks", {})
 
+GATE   = f"{ccg}/bin/ccguard-gate.sh"
+PROMPT = f"{ccg}/bin/ccguard-prompt.py"
+OURS   = (GATE, PROMPT)
+
 def strip(event):
-    """Remove any prior ccguard entries so re-running never duplicates hooks,
-    and never disturbs hooks that belong to anybody else."""
+    """Remove ONLY the hooks we installed, matched by their exact script path.
+    Matching on the substring 'ccguard' would silently delete a user's own
+    ~/bin/my-ccguard-wrapper.sh hook and never give it back."""
     kept = []
     for entry in hooks.get(event, []):
         cmds = " ".join(h.get("command", "") for h in entry.get("hooks", []))
-        if "ccguard" not in cmds:
+        if not any(o in cmds for o in OURS):
             kept.append(entry)
     if kept:
         hooks[event] = kept
@@ -94,27 +110,38 @@ strip("UserPromptSubmit")
 # bypassed by --dangerously-skip-permissions. This is what halts in-flight work.
 hooks.setdefault("PreToolUse", []).append({
     "matcher": "*",
-    "hooks": [{"type": "command", "command": f"bash {ccg}/bin/ccguard-gate.sh", "timeout": 10}],
+    "hooks": [{"type": "command", "command": f"bash {GATE}", "timeout": 10}],
 })
 # UserPromptSubmit refuses new prompts for exactly zero tokens.
 hooks.setdefault("UserPromptSubmit", []).append({
-    "hooks": [{"type": "command", "command": f"python3 {ccg}/bin/ccguard-prompt.py", "timeout": 10}],
+    "hooks": [{"type": "command", "command": f"python3 {PROMPT}", "timeout": 10}],
 })
 
-# Wrap (never clobber) an existing statusLine.
+# Wrap (never clobber) an existing statusLine. Preserve the whole original dict,
+# not just its command, so settings like padding survive a round trip.
+wrapped_path = os.path.join(ccg, "wrapped-statusline.json")
 sl = s.get("statusLine")
-ours = f"bash {ccg}/bin/ccguard-statusline.sh"
-if isinstance(sl, dict) and "ccguard" not in sl.get("command", ""):
-    open(f"{ccg}/wrapped-statusline", "w").write(sl.get("command", "").strip() + "\n")
-    print(f"  wrapping your existing statusLine: {sl.get('command','')[:60]}")
-s["statusLine"] = {"type": "command", "command": ours, "padding": 0}
+if isinstance(sl, dict) and "ccguard-statusline" not in sl.get("command", ""):
+    json.dump(sl, open(wrapped_path, "w"))
+    print(f"  wrapping your existing statusLine: {sl.get('command','')[:55]}")
+elif not isinstance(sl, dict) and os.path.exists(wrapped_path):
+    # They had no statusLine this time. Clear any stale one we saved earlier, or
+    # uninstall would resurrect a statusLine the user had since deleted.
+    os.remove(wrapped_path)
+
+s["statusLine"] = {"type": "command",
+                   "command": f"bash {ccg}/bin/ccguard-statusline.sh", "padding": 0}
 
 json.dump(s, open(settings_path, "w"), indent=2)
 print("  hooks merged: PreToolUse + UserPromptSubmit + statusLine sensor")
 PY
 
 # ---------------------------------------------------------------- 3. daemon
+# The daemon is what un-pauses you. If it silently fails to load, ccguard would
+# still pause -- and the hooks' self-expiry would be the only thing that ever let
+# you back in. So verify the load and fail loudly rather than print "ok".
 OS="$(uname -s)"
+DAEMON_OK=0
 if [ "$OS" = "Darwin" ]; then
   mkdir -p "$HOME/Library/LaunchAgents"
   cat > "$PLIST" <<EOF
@@ -143,7 +170,10 @@ EOF
   launchctl bootout "gui/$(id -u)/$PLIST_ID" 2>/dev/null || true
   launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null \
     || launchctl load -w "$PLIST" 2>/dev/null || true
-  say "daemon loaded (launchd, every 60s)"
+  sleep 1
+  if launchctl list 2>/dev/null | grep -q "$PLIST_ID"; then
+    DAEMON_OK=1; say "daemon loaded (launchd, every 60s)"
+  fi
 elif command -v systemctl >/dev/null; then
   mkdir -p "$HOME/.config/systemd/user"
   cat > "$HOME/.config/systemd/user/ccguard.service" <<EOF
@@ -166,20 +196,24 @@ WantedBy=timers.target
 EOF
   systemctl --user daemon-reload
   systemctl --user enable --now ccguard.timer
-  say "daemon enabled (systemd timer, every 60s)"
+  systemctl --user is-active --quiet ccguard.timer && { DAEMON_OK=1; say "daemon enabled (systemd timer, every 60s)"; }
 else
   line="* * * * * CCGUARD_HOME=$CCG $CCG/bin/ccguard tick >/dev/null 2>&1"
   ( crontab -l 2>/dev/null | grep -v 'ccguard tick' ; echo "$line" ) | crontab -
-  say "daemon installed (cron, every 60s)"
+  crontab -l 2>/dev/null | grep -q 'ccguard tick' && { DAEMON_OK=1; say "daemon installed (cron, every 60s)"; }
+fi
+
+if [ "$DAEMON_OK" -ne 1 ]; then
+  echo
+  echo "  !! DAEMON DID NOT LOAD. ccguard can pause but nothing will auto-resume"
+  echo "  !! on time. Fix this before relying on it. (The hooks self-expire past"
+  echo "  !! the reset, so you cannot be locked out -- but resume will be late.)"
 fi
 
 # ---------------------------------------------------------------- 4. verify
 echo
 "$CCG/bin/ccguard" doctor || true
 echo
-echo "Done. 'ccguard status' any time. Add to PATH:"
-echo "    export PATH=\"\$PATH:$CCG/bin\""
-echo
-echo "NOTE: hooks are re-read live, so the guard is active in sessions already"
-echo "running. It is armed, not tripped -- nothing is blocked until you cross"
-echo "the threshold."
+echo "Done. Add to PATH:  export PATH=\"\$PATH:$CCG/bin\""
+echo "Hooks are re-read live, so the guard is active in sessions already running."
+echo "It is ARMED, not tripped -- nothing is blocked until you cross the threshold."

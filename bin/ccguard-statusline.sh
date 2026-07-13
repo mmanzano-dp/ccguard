@@ -14,10 +14,13 @@ CCG="${CCGUARD_HOME:-$HOME/.ccguard}"
 
 printf '%s' "$payload" | "$CCG/bin/ccguard-harvest.py" >/dev/null 2>&1 &
 
-WRAPPED="$CCG/wrapped-statusline"
+WRAPPED="$CCG/wrapped-statusline.json"
 if [ -s "$WRAPPED" ]; then
-  printf '%s' "$payload" | eval "$(cat "$WRAPPED")"
-  exit 0
+  cmd=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("command",""))' "$WRAPPED" 2>/dev/null)
+  if [ -n "$cmd" ]; then
+    printf '%s' "$payload" | eval "$cmd"
+    exit 0
+  fi
 fi
 
 printf '%s' "$payload" | python3 -c '

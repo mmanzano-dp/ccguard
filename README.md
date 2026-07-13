@@ -95,13 +95,32 @@ signal, so one failing does not strand you:
 - **`resets_at` passes** on the wall clock (backstop — survives the OAuth token
   going stale overnight, an API outage, anything that blinds the sensor).
 
-Then it clears the state and drains the queue: every job that was refused gets
-relaunched, in its original working directory.
+Then it drains the queue, which holds two different kinds of thing:
+
+- **Prompts refused while paused** (cron jobs, scheduled runs). Relaunched in their
+  original working directory.
+- **Sessions halted mid-flight by the gate.** This is the one that matters. A job
+  that started at 60% and got stopped at 95% consumed its prompt hours ago, so
+  queueing prompts alone would never bring it back — ccguard would have protected
+  your quota and lost your work. Instead the gate records the halted `session_id`,
+  and resume relaunches it with `claude --resume <id>`, which **continues the
+  conversation** rather than re-running it from zero (so it does not repeat side
+  effects it already performed).
 
 ## Everything fails open
 
 If `state.json` is missing, unreadable, empty, or corrupt — **the hooks allow the
 call**. Every error path is `exit 0`.
+
+The hooks also **self-expire**. They do not just check "am I paused?", they check
+"am I paused, and is the reset still in the future?" Past `resets_at` + 15 min, they
+allow regardless of what the state file says. The daemon is normally what un-pauses
+you, so without this, a daemon that never loaded, got unloaded, died, or belonged to
+a Mac that rebooted to a login window overnight would leave a stale `tripped` file
+that locks you out **forever**.
+
+Tested: disk full, unwritable state file, *and* a dead daemon — the user still gets
+through, 15 minutes past the reset at worst.
 
 This is deliberate and non-negotiable. A guard that fails *closed* would lock you
 out of your own CLI in the middle of the night, which is a far worse outcome than

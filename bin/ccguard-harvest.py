@@ -93,7 +93,9 @@ except Exception:
 fh = usage.get("five_hour")
 if state.get("state") != "tripped" and fh and fh["used_pct"] >= threshold:
     now = time.time()
-    resets_at = fh.get("resets_at") or (now + 5 * 3600)
+    # Floor the reset time, so a stale/absent value can never produce a trip that
+    # instantly wall-clock-resumes and then re-trips in a loop.
+    resets_at = max(fh.get("resets_at") or 0, now + 600)
     human = time.strftime("%a %H:%M %Z", time.localtime(resets_at))
     write_atomic(HOME / "state.json", {
         "state": "tripped",
@@ -105,6 +107,11 @@ if state.get("state") != "tripped" and fh and fh["used_pct"] >= threshold:
         "resets_at": resets_at,
         "resets_at_human": human,
         "tripped_by": "statusline",
+        # We are a hook, not the daemon: we can block instantly, but we cannot
+        # run the user's on_pause script or post a notification. Flag it so the
+        # daemon does that on its next tick -- otherwise an on_pause that stops
+        # docker workers would silently never run for the most common trip path.
+        "pending_side_effects": True,
     })
     try:
         (HOME / "logs").mkdir(parents=True, exist_ok=True)

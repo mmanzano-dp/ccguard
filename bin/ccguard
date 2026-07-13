@@ -38,9 +38,14 @@ QUEUE = HOME / "queue.jsonl"
 LOGS = HOME / "logs"
 LOG = LOGS / "ccguard.log"
 
-API_BASE = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/")
+# Deliberately NOT ANTHROPIC_BASE_URL. That variable is commonly set to point at
+# a gateway or proxy, and honoring it here would ship the user's Claude account
+# Bearer token to that host on every poll. This is an anthropic.com OAuth token;
+# it goes to anthropic.com. Override only via a ccguard-specific var.
+API_BASE = os.environ.get("CCGUARD_BASE_URL", "https://api.anthropic.com").rstrip("/")
 USAGE_PATH = "/api/oauth/usage"
 OAUTH_BETA = "oauth-2025-04-20"
+GRACE_SEC = 900
 
 DEFAULTS = {
     # Trip when the 5h window reaches this percent. The gap to 100 is the
@@ -97,6 +102,21 @@ def log(msg: str) -> None:
         fh.write(line + "\n")
     if os.environ.get("CCGUARD_VERBOSE"):
         print(line, file=sys.stderr)
+
+
+def log_throttled(key: str, msg: str, period: int = 3600) -> None:
+    """For conditions that recur on every 60s tick (an unreadable token, say).
+    Logging those raw would write 1440 identical lines a day and bury the four
+    lines that matter."""
+    stamp = LOGS / f".throttle-{key}"
+    try:
+        if stamp.exists() and (now() - stamp.stat().st_mtime) < period:
+            return
+        LOGS.mkdir(parents=True, exist_ok=True)
+        stamp.touch()
+    except Exception:
+        pass
+    log(msg)
 
 
 def write_atomic(path: Path, data: dict) -> None:
@@ -194,7 +214,14 @@ def _norm_ts(v) -> float | None:
             f /= 1000.0
         return f if f > 0 else None
     try:
-        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        # An offsetless string would otherwise be read as LOCAL time. The API
+        # sends +00:00 today, but if that ever drifts, a Phoenix machine would
+        # compute a reset 7 hours off and the wall-clock backstop would inherit
+        # the same error. Assume UTC when no offset is given.
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
     except Exception:
         return None
 
@@ -254,7 +281,8 @@ def fetch_usage() -> dict | None:
     This is a plain GET. It consumes ZERO tokens and does not touch the limit."""
     tok = _oauth_token()
     if not tok:
-        log("sense: no oauth token available")
+        log_throttled("no-token", "sense: no oauth token available "
+                                  "(guard is failing open; nothing will be blocked)")
         return None
     req = urllib.request.Request(
         API_BASE + USAGE_PATH,
@@ -270,10 +298,11 @@ def fetch_usage() -> dict | None:
         with urllib.request.urlopen(req, timeout=15) as resp:
             body = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        log(f"sense: HTTP {e.code} from {USAGE_PATH}")
+        log_throttled(f"http-{e.code}", f"sense: HTTP {e.code} from {USAGE_PATH} "
+                                        f"(guard is failing open)")
         return None
     except Exception as e:
-        log(f"sense: {type(e).__name__}: {e}")
+        log_throttled("fetch-err", f"sense: {type(e).__name__}: {e}")
         return None
     parsed = _parse_usage(body)
     if not parsed:
@@ -313,7 +342,12 @@ def _run_hook_script(path: str, env: dict) -> None:
 
 
 def do_trip(cfg: dict, limit: str, window: dict, usage: dict, forced: bool = False) -> None:
-    resets_at = window.get("resets_at") or (now() + 5 * 3600)
+    # Never trip with a resets_at that is already in the past (or seconds away).
+    # A stale reading can carry an expired reset time; without this floor we
+    # would trip, immediately wall-clock resume, trip again on the same stale
+    # reading, and flap -- firing on_pause/on_resume and burning max_attempts on
+    # the queued jobs every cycle until they are dropped.
+    resets_at = max(window.get("resets_at") or 0, now() + 600)
     st = {
         "state": "tripped",
         "limit": limit,
@@ -349,13 +383,27 @@ def do_resume(cfg: dict, st: dict, reason: str) -> None:
     write_atomic(STATE, {"state": "armed", "resumed_at": now(),
                          "resumed_at_human": human(now()), "resume_reason": reason})
     log(f"RESUME ({reason})")
+    # Halted-session markers are per-trip; a session halted last window must be
+    # allowed to record itself again if it gets halted in the next one.
+    try:
+        for m in (HOME / "halted").glob("*"):
+            m.unlink(missing_ok=True)
+    except Exception:
+        pass
     _run_hook_script(cfg.get("on_resume", ""), {
         "CCGUARD_EVENT": "resume", "CCGUARD_REASON": reason,
     })
     n = drain_queue(cfg)
-    notify(cfg, "ccguard: resumed",
-           f"Usage window rolled. {n} queued job(s) restarted." if n
-           else "Usage window rolled. Activity unblocked.")
+    mode = cfg.get("resume", {}).get("mode", "rerun")
+    if mode == "rerun":
+        msg = f"Usage window rolled. {n} job(s) restarted." if n else \
+              "Usage window rolled. Activity unblocked."
+    elif mode == "notify":
+        msg = f"Usage window rolled. {n} job(s) waiting in the queue for you." if n else \
+              "Usage window rolled. Activity unblocked."
+    else:
+        msg = "Usage window rolled. Activity unblocked."
+    notify(cfg, "ccguard: resumed", msg)
 
 
 def drain_queue(cfg: dict) -> int:
@@ -374,15 +422,23 @@ def drain_queue(cfg: dict) -> int:
             except Exception:
                 pass
 
-    # Archive first so a crash mid-drain can never re-run anything twice.
+    if not items:
+        return 0
+
+    # mode=notify promises to LEAVE the queue for you. Archiving it here would
+    # break that promise and hide the jobs in logs/ where nothing looks.
+    if mode == "notify":
+        log(f"resume: {len(items)} queued item(s) left in the queue for you (mode=notify)")
+        return len(items)
+
+    # Archive before launching, so a crash mid-drain can never re-run anything
+    # twice. From here on the queue file is ours.
     LOGS.mkdir(parents=True, exist_ok=True)
     QUEUE.replace(LOGS / f"queue-{int(now())}.jsonl")
 
-    if mode == "off" or not items:
+    if mode == "off":
+        log(f"resume: discarded {len(items)} queued item(s) (mode=off)")
         return 0
-    if mode == "notify":
-        log(f"resume: {len(items)} queued item(s) left for you (mode=notify)")
-        return len(items)
 
     max_attempts = rc.get("max_attempts", 3)
 
@@ -416,25 +472,49 @@ def drain_queue(cfg: dict) -> int:
     claude = cfg.get("claude_bin") or shutil.which("claude") or "claude"
     launched = 0
     for i, item in enumerate(eligible):
-        prompt = item.get("prompt", "").strip()
         cwd = item.get("cwd") or str(Path.home())
-        if not prompt or not Path(cwd).is_dir():
+        if not Path(cwd).is_dir():
+            log(f"resume: SKIPPED, cwd no longer exists: {cwd}")
             continue
-        out = LOGS / f"resume-{int(now())}-{i}.log"
-        cmd = [claude, "-p", *rc.get("claude_args", []), prompt]
+
+        kind = item.get("kind", "prompt")
+        sid = item.get("session_id")
         attempt = int(item.get("attempts", 0)) + 1
+        args = list(rc.get("claude_args", []))
+
+        if kind == "resume_session" and sid:
+            # Continue the halted conversation rather than re-running it from
+            # zero -- which would repeat any side effects it already performed.
+            args += ["--resume", str(sid)]
+            stdin_text = ("The ccguard usage-limit pause has lifted and the 5-hour window "
+                          "has reset. Continue exactly where you left off.")
+            label = f"resume session {str(sid)[:8]}"
+        else:
+            stdin_text = item.get("prompt", "").strip()
+            if not stdin_text:
+                continue
+            label = repr(stdin_text[:70])
+
+        # The prompt goes on STDIN, never as a positional arg. A queued prompt
+        # beginning with "-" (they can be machine-generated) would otherwise be
+        # parsed as a claude flag: a prompt of "--version" just prints a version
+        # and the job silently evaporates.
+        cmd = [claude, "-p", *args]
+        out = LOGS / f"resume-{int(now())}-{i}.log"
         try:
             with out.open("w") as fh:
-                subprocess.Popen(
-                    cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+                p = subprocess.Popen(
+                    cmd, cwd=cwd, stdin=subprocess.PIPE,
                     stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
                     # Threaded through so that if this run is blocked again, the
-                    # prompt hook records attempt N+1 instead of starting over.
+                    # hooks record attempt N+1 instead of starting the count over.
                     env={**os.environ, "CCGUARD_ATTEMPT": str(attempt)},
                 )
+            p.stdin.write(stdin_text.encode())
+            p.stdin.close()
             launched += 1
             log(f"resume: relaunched (attempt {attempt}/{max_attempts}) in {cwd}: "
-                f"{prompt[:70]!r} -> {out.name}")
+                f"{label} -> {out.name}")
             time.sleep(rc.get("stagger_sec", 20) if i < len(eligible) - 1 else 0)
         except Exception as e:
             log(f"resume: relaunch failed: {e}")
@@ -443,13 +523,57 @@ def drain_queue(cfg: dict) -> int:
 
 # --------------------------------------------------------------------- tick
 
+def rotate_logs() -> None:
+    """An unattended box left running for months fills its disk with our logs,
+    and a full disk is itself a resume failure. Keep it bounded."""
+    try:
+        if LOG.exists() and LOG.stat().st_size > 5_000_000:
+            LOG.replace(LOGS / "ccguard.log.1")
+        cutoff = now() - 14 * 86400
+        for old in list(LOGS.glob("resume-*.log")) + list(LOGS.glob("queue-*.jsonl")):
+            if old.stat().st_mtime < cutoff:
+                old.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def tick(cfg: dict) -> None:
+    rotate_logs()
     st = load_state()
     usage = read_usage()
+
+    # Caching the reading is a nicety. It must NEVER be able to stop us from
+    # resuming: an unhandled ENOSPC here (disk full at 3am, which is exactly when
+    # it happens) would raise before the tripped branch below and leave a paused
+    # machine paused forever, with a live daemon dutifully crashing every 60s.
     if usage:
-        write_atomic(USAGE, usage)
+        try:
+            write_atomic(USAGE, usage)
+        except Exception as e:
+            log(f"tick: usage cache write failed, continuing: {e}")
 
     if st.get("state") == "tripped":
+        # A statusline-initiated trip blocks instantly (good) but runs inside a
+        # hook, so it cannot fire on_pause or post a notification. Finish that
+        # work here, or a user whose on_pause stops their docker workers would
+        # find it silently never ran for the most common trip path.
+        if st.get("pending_side_effects"):
+            st.pop("pending_side_effects", None)
+            try:
+                write_atomic(STATE, st)
+            except Exception:
+                pass
+            log("trip: running deferred side effects for a statusline trip")
+            notify(cfg, "ccguard: paused",
+                   f"5h window at {st.get('utilization_pct')}%. "
+                   f"Auto-resume {st.get('resets_at_human')}.")
+            _run_hook_script(cfg.get("on_pause", ""), {
+                "CCGUARD_EVENT": "pause",
+                "CCGUARD_LIMIT": str(st.get("limit", "five_hour")),
+                "CCGUARD_UTILIZATION": str(st.get("utilization_pct", "")),
+                "CCGUARD_RESETS_AT": str(int(st.get("resets_at") or 0)),
+            })
+
         resets_at = st.get("resets_at") or (st.get("tripped_at", now()) + 5 * 3600)
 
         # Ground truth: the window rolled if utilization actually collapsed.
@@ -471,7 +595,20 @@ def tick(cfg: dict) -> None:
             do_resume(cfg, st, "reset time reached")
         return
 
-    # Armed. Fail open: no reading means no trip.
+    # --- armed ---
+
+    # A hook can append to the queue in the millisecond window between us reading
+    # it and us writing the armed state. Sweep up anything left behind, or that
+    # job sits in the queue until some future resume that may never come.
+    try:
+        if QUEUE.exists() and QUEUE.stat().st_size > 0:
+            n = drain_queue(cfg)
+            if n:
+                log(f"tick: drained {n} straggler(s) queued during the resume race")
+    except Exception as e:
+        log(f"tick: straggler drain failed: {e}")
+
+    # Fail open: no reading means no trip.
     if not usage:
         return
 
@@ -480,9 +617,17 @@ def tick(cfg: dict) -> None:
         checks.append(("seven_day", cfg["seven_day_threshold_pct"]))
     for limit, thresh in checks:
         w = usage.get(limit)
-        if w and thresh and w["used_pct"] >= thresh:
-            do_trip(cfg, limit, w, usage)
-            return
+        if not (w and thresh and w["used_pct"] >= thresh):
+            continue
+        # A CACHED reading whose reset time has already passed describes a window
+        # that has since rolled over. Tripping on it would pause us for a limit we
+        # are no longer anywhere near.
+        if usage.get("source") != "api" and w.get("resets_at") and w["resets_at"] < now():
+            log(f"tick: ignoring stale cached {limit} reading ({w['used_pct']}%) "
+                f"-- its window already reset")
+            continue
+        do_trip(cfg, limit, w, usage)
+        return
 
 
 # --------------------------------------------------------------------- CLI
@@ -542,12 +687,23 @@ def cmd_doctor(cfg, args) -> int:
     chk("PreToolUse hook installed", "ccguard-gate" in hooks)
     chk("UserPromptSubmit hook installed", "ccguard-prompt" in hooks)
     chk("statusLine sensor installed", "ccguard-statusline" in json.dumps(s.get("statusLine", {})))
+    chk("halt recorder present", (HOME / "bin" / "ccguard-halt.py").is_file())
 
     if platform.system() == "Darwin":
         r = subprocess.run(["launchctl", "list"], capture_output=True, text=True)
-        chk("daemon loaded (launchd)", "com.ccguard.daemon" in r.stdout)
+        chk("daemon loaded (launchd)", "com.ccguard.daemon" in r.stdout,
+            "" if "com.ccguard.daemon" in r.stdout else "nothing will auto-resume on time")
+
     st = load_state()
+    tripped = st.get("state") == "tripped"
     chk("state", True, st.get("state", "armed"))
+    if tripped:
+        exp = st.get("resets_at") or 0
+        stale = now() > exp + GRACE_SEC
+        chk("paused state is not stale", not stale,
+            "hooks have self-expired and are allowing (daemon is not resuming)"
+            if stale else f"auto-resume {st.get('resets_at_human')}")
+
     print("\n" + ("All good." if ok else "Problems above. Re-run install.sh."))
     return 0 if ok else 1
 
@@ -596,6 +752,15 @@ def main() -> int:
             QUEUE.unlink(missing_ok=True)
             print("queue cleared.")
         elif args.action == "drain":
+            # Draining while paused relaunches jobs straight back into the gate,
+            # which blocks them and increments attempts. Three of those and the
+            # job is dropped for good, having made zero progress.
+            if load_state().get("state") == "tripped":
+                print("refusing: ccguard is PAUSED. Draining now would relaunch jobs "
+                      "into the block and burn their retry budget.\n"
+                      "Run 'ccguard resume' first, or just wait -- the daemon drains "
+                      "the queue automatically at reset.")
+                return 1
             print(f"relaunched {drain_queue(cfg)} job(s).")
         else:
             if not QUEUE.exists():
@@ -606,8 +771,15 @@ def main() -> int:
                     d = json.loads(line)
                 except Exception:
                     continue
-                print(f"  [{d.get('entrypoint','?'):<8}] {d.get('cwd','?')}\n"
-                      f"      {d.get('prompt','')[:100]!r}")
+                if d.get("kind") == "resume_session":
+                    what = (f"halted session {str(d.get('session_id'))[:8]} "
+                            f"-- will CONTINUE where it stopped")
+                else:
+                    what = repr(d.get("prompt", "")[:90])
+                att = d.get("attempts", 0)
+                suffix = f"  (attempt {att + 1})" if att else ""
+                print(f"  [{d.get('entrypoint','?'):<8}] {d.get('cwd','?')}{suffix}\n"
+                      f"      {what}")
         return 0
     p.print_help()
     return 1
