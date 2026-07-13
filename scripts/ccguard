@@ -992,11 +992,17 @@ def cmd_status(cfg, args) -> int:
     print(f"  source    {src}, {age}s ago{note}")
     # A dead daemon must never read as a live number. The cache legitimately
     # ages up to poll.idle_sec while nothing is running, so only warn past that
-    # (plus one tick of slack) -- a healthy idle machine stays quiet.
+    # (plus one tick of slack) -- a healthy idle machine stays quiet. With the
+    # guard off, ticks skip on purpose, so an old cache means nothing is wrong;
+    # gate on the config (not the state file, which can lag a manual edit).
     stale_after = cfg.get("poll", {}).get("idle_sec", 600) + 60
     if age > stale_after and now() >= _backoff_until():
-        print(f"  warning   cache is {age // 60}m old; the daemon may not be "
-              f"running -- check with: ccguard doctor")
+        if cfg.get("enabled", False):
+            print(f"  warning   cache is {age // 60}m old; the daemon may not be "
+                  f"running -- check with: ccguard doctor")
+        else:
+            print(f"  note      cache is {age // 60}m old; guard is off, so the "
+                  f"cache will not refresh")
     if tripped:
         print(f"  paused    since {st.get('tripped_at_human')}  ->  auto-resume {st.get('resets_at_human')}")
     q = len(QUEUE.read_text().splitlines()) if QUEUE.exists() else 0
