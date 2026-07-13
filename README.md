@@ -17,25 +17,76 @@ $ ccguard status
 
 ## Install
 
-It is a Claude Code plugin. Unpack it somewhere, then from inside Claude Code:
+It is a Claude Code plugin. From inside Claude Code:
 
 ```
-/plugin marketplace add /path/to/ccguard
+/plugin marketplace add dualpath-emarkow/ccguard
 /plugin install ccguard@ccguard
 /ccguard-setup
+/ccguard-on          # <-- it ships OFF. Nothing is guarded until you do this.
 ```
 
-The plugin carries its own hooks (`hooks/hooks.json`), so **your `settings.json` is
-never modified**. `/ccguard-setup` installs the one piece that cannot live inside
-Claude Code: a 60-second timer (see below).
+**ccguard is OFF by default.** Installing a plugin should never silently take over your
+CLI and start refusing your prompts. You opt in.
 
-Then, any time:
+The plugin carries its own hooks (`hooks/hooks.json`), so **your `settings.json` is never
+modified**. `/ccguard-setup` installs the one piece that cannot live inside Claude Code:
+a 60-second timer (see below).
+
+## Upgrading
+
+**Upgrading turns ccguard OFF, even if you had it on.** That is deliberate. 1.3.0 changes
+what resume actually *does* — it now replays the prompt you were blocked on, interactive
+ones included — and every version before it told you to "resubmit" instead. Nobody should
+stay silently armed across a change like that.
+
+So after `/ccguard-setup`, you re-arm on purpose:
 
 ```
-/ccguard          # usage + guard state
+/ccguard-on
 ```
 
-To remove: `/plugin uninstall ccguard`, then `bash ~/.ccguard/bin/ccguard-teardown.sh`.
+If it had you paused at the time, the upgrade lifts that pause too. Re-running
+`/ccguard-setup` later, once you are on 1.3.0, leaves your choice alone.
+
+## Turning it off
+
+**Instantly, at any time:**
+
+```
+/ccguard-off             # or: ccguard off
+```
+
+That is immediate. Nothing more gets blocked, and **if it currently has you paused, that
+pause is lifted right away** — you can keep working the second you run it. It is a switch,
+not a setting you have to wait on.
+
+**If you cannot get to a prompt** (say ccguard has blocked you and you want out *now*), from
+any terminal:
+
+```
+~/.ccguard/bin/ccguard off
+```
+
+**And if all else fails, it cannot trap you anyway.** The hooks self-expire: past the reset
+time plus a 15-minute grace, they stop blocking no matter what the daemon thinks, no matter
+what the state file says. See [Everything fails open](#everything-fails-open).
+
+**Remove it completely:**
+
+```
+/plugin uninstall ccguard                    # removes the hooks
+bash ~/.ccguard/bin/ccguard-teardown.sh      # removes the timer, restores your statusLine
+rm -rf ~/.ccguard                            # removes config, logs, queue
+```
+
+## Day to day
+
+```
+/ccguard          # usage + whether it is on, off, or paused
+/ccguard-on       # arm it
+/ccguard-off      # disarm it, right now
+```
 
 ## Why this exists
 

@@ -41,6 +41,8 @@ if [ ! -f "$CCG/config.json" ]; then
 import json, sys
 path, claude_bin = sys.argv[1], sys.argv[2]
 json.dump({
+    "config_version": "1.2.0",
+    "enabled": False,
     "threshold_pct": 95.0,
     "seven_day_threshold_pct": 98.0,
     "resume_below_pct": 80.0,
@@ -87,6 +89,29 @@ def put(k, v):
         added.append(k)
 put("claude_bin", claude_bin)
 put("trip_when_blind_above_pct", 90.0)
+
+# --- one-time forced disarm on the way to 1.2.0 ---
+# 1.2.0 changes what resume DOES (it now replays the prompt you were blocked on,
+# interactive ones included), and every version before it told users to
+# "resubmit". Nobody should be left silently armed across that change. So this
+# upgrade turns the guard OFF for everyone -- INCLUDING people who had it ON --
+# and they re-arm deliberately, with the new behaviour in front of them. Routine
+# re-runs at 1.2.0+ leave their choice alone.
+CONFIG_VERSION = "1.2.0"
+def _v(x):
+    try:
+        return tuple(int(n) for n in str(x).split("."))
+    except Exception:
+        return (0,)
+
+forced_off = False
+if _v(cfg.get("config_version", "0")) < _v(CONFIG_VERSION):
+    forced_off = bool(cfg.get("enabled"))
+    cfg["enabled"] = False
+    cfg["config_version"] = CONFIG_VERSION
+    added.append("config_version")
+else:
+    cfg.setdefault("enabled", False)
 put("poll", {"idle_sec": 600, "cold_sec": 300, "warm_sec": 120,
              "hot_sec": 45, "tripped_sec": 300, "max_cache_age_sec": 1800})
 # v1.2: interactive prompts are replayed too. Upgrade an existing config in
@@ -100,14 +125,22 @@ if "interactive_grace_sec" not in r:
     r["interactive_grace_sec"] = 120; added.append("resume.interactive_grace_sec")
 json.dump(cfg, open(path, "w"), indent=2)
 print("  config.json kept (yours)" + (f"; new keys added: {', '.join(added)}" if added else ""))
+if forced_off:
+    print("  !! This upgrade turned ccguard OFF (it was on).")
+    print("  !! 1.2.0 changes what resume does. Re-arm deliberately:  ccguard on")
 PY
 fi
 
-# Never clobber a live paused state on re-setup.
-if [ ! -f "$CCG/state.json" ]; then
-  echo '{"state": "armed"}' > "$CCG/state.json"
-elif grep -q '"tripped"' "$CCG/state.json" 2>/dev/null; then
-  say "NOTE: ccguard is currently PAUSED; leaving that intact"
+# The state file must NEVER claim to be armed while the guard is off. If this run
+# disarmed them (a new install, or the forced 1.2.0 disarm), that ALSO lifts any
+# pause in progress: you are never left blocked by a guard that is switched off.
+if grep -q '"enabled": true' "$CCG/config.json" 2>/dev/null; then
+  [ -f "$CCG/state.json" ] || echo '{"state": "armed"}' > "$CCG/state.json"
+  if grep -q '"tripped"' "$CCG/state.json" 2>/dev/null; then
+    say "NOTE: ccguard is currently PAUSED; leaving that intact"
+  fi
+else
+  echo '{"state": "off"}' > "$CCG/state.json"
 fi
 
 # ---------------------------------------------------------------- 2. the timer
@@ -195,3 +228,14 @@ fi
 
 echo
 "$CCG/bin/ccguard" doctor || true
+
+if ! grep -q '"enabled": true' "$CCG/config.json" 2>/dev/null; then
+  echo
+  echo "  ---------------------------------------------------------------"
+  echo "  ccguard is installed but OFF. It is not blocking anything yet."
+  echo
+  echo "    Arm it:     ccguard on      (or /ccguard-on)"
+  echo "    Turn off:   ccguard off     (or /ccguard-off)  -- instant, and"
+  echo "                                lifts any pause in progress"
+  echo "  ---------------------------------------------------------------"
+fi

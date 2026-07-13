@@ -8,7 +8,7 @@
     {
       "name": "ccguard",
       "source": "./",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "description": "Pauses all Claude Code activity before you hit the 5-hour usage limit, and automatically resumes when the window resets. No human in the loop."
     }
   ]

@@ -49,6 +49,11 @@ OAUTH_BETA = "oauth-2025-04-20"
 GRACE_SEC = 900
 
 DEFAULTS = {
+    # MASTER SWITCH. New installs are OFF: installing a plugin should never
+    # silently take over someone's CLI and start refusing their prompts. You opt
+    # in with `ccguard on` (or /ccguard-on). `ccguard off` disarms instantly and
+    # lifts any pause in progress.
+    "enabled": False,
     # Trip when the 5h window reaches this percent. The gap to 100 is the
     # drain budget for agents already in flight.
     "threshold_pct": 95.0,
@@ -797,9 +802,41 @@ def rotate_logs() -> None:
         pass
 
 
+def set_enabled(cfg: dict, on: bool) -> None:
+    """The master switch. Off means off NOW -- any pause in progress is lifted,
+    so you are never left blocked by a guard you just turned off."""
+    try:
+        user = load_json(CONFIG, {})
+        user["enabled"] = on
+        write_atomic(CONFIG, user)
+    except Exception as e:
+        log(f"could not persist enabled={on}: {e}")
+    if on:
+        write_atomic(STATE, {"state": "armed", "enabled_at": now()})
+        log("ENABLED — guard is armed")
+    else:
+        # Anything other than "tripped" means the hooks allow, so this releases
+        # an in-progress pause immediately.
+        write_atomic(STATE, {"state": "off", "disabled_at": now()})
+        log("DISABLED — guard is off, nothing will be blocked")
+
+
 def tick(cfg: dict) -> None:
     rotate_logs()
     st = load_state()
+
+    # Master switch. Never trip while off, never leave a stale pause behind if
+    # someone turns it off mid-pause, and never let the state file claim "armed"
+    # while the guard is actually off -- a state file that lies about itself is
+    # how you lose an hour at 3am.
+    if not cfg.get("enabled", False):
+        if st.get("state") != "off":
+            was_paused = st.get("state") == "tripped"
+            write_atomic(STATE, {"state": "off", "disabled_at": now()})
+            if was_paused:
+                log("guard is disabled — lifted the pause that was in progress")
+        return
+
     usage = read_usage(cfg, tripped=st.get("state") == "tripped")
 
     # Caching the reading is a nicety. It must NEVER be able to stop us from
@@ -927,7 +964,12 @@ def cmd_status(cfg, args) -> int:
         print(json.dumps({"state": st, "usage": usage, "config": cfg}, indent=2, default=str))
         return 0
 
-    print(f"  ccguard   {'PAUSED' if tripped else 'armed'}")
+    if not cfg.get("enabled", False):
+        print("  ccguard   OFF — nothing will be blocked")
+        print("            turn it on with:  ccguard on   (or /ccguard-on)")
+    else:
+        print(f"  ccguard   {'PAUSED' if tripped else 'armed'}"
+              f"{'' if tripped else '  (turn off: ccguard off)'}")
     if not usage:
         print("  usage     unavailable (guard is failing open; nothing will be blocked)")
         return 0
@@ -965,6 +1007,9 @@ def cmd_doctor(cfg, args) -> int:
         print(f"  [{'ok' if good else 'XX'}] {label}{'  ' + detail if detail else ''}")
 
     print("ccguard doctor\n")
+    on = cfg.get("enabled", False)
+    print(f"  [{'ok' if on else '--'}] guard is {'ON (armed)' if on else 'OFF'}"
+          f"{'' if on else '  nothing is blocked; run: ccguard on'}")
     chk("home", HOME.is_dir(), str(HOME))
     chk("config", CONFIG.is_file(), str(CONFIG))
     tok = _oauth_token()
@@ -1033,6 +1078,8 @@ def main() -> int:
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--no-fetch", action="store_true", help="use cache only")
 
+    sub.add_parser("on", help="ARM the guard (it is off by default)")
+    sub.add_parser("off", help="DISARM the guard now; lifts any pause in progress")
     sub.add_parser("tick", help="one daemon iteration (called by launchd/cron)")
     sub.add_parser("doctor", help="verify the install")
     sub.add_parser("resume", help="force resume now")
@@ -1049,6 +1096,17 @@ def main() -> int:
         if args.cmd is None:
             args = argparse.Namespace(json=False, no_fetch=False)
         return cmd_status(cfg, args)
+    if args.cmd == "on":
+        set_enabled(cfg, True)
+        print("ccguard is ON. It will pause everything at "
+              f"{cfg['threshold_pct']}% of the 5h window and resume by itself at reset.")
+        print("Turn it off any time with:  ccguard off")
+        return 0
+    if args.cmd == "off":
+        set_enabled(cfg, False)
+        print("ccguard is OFF. Nothing will be blocked, and any pause in progress "
+              "has been lifted.\nTurn it back on with:  ccguard on")
+        return 0
     if args.cmd == "tick":
         tick(cfg)
         return 0
