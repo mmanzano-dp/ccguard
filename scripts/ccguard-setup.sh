@@ -71,7 +71,25 @@ PY
   chmod 600 "$CCG/config.json"
   say "config.json written (pause at 95%)"
 else
-  say "config.json kept (yours)"
+  # Backfill keys added in newer versions so upgraders can actually SEE them.
+  # Existing values are never overwritten. (Defaults already apply at runtime;
+  # this is purely so the options are discoverable in the file.)
+  python3 - "$CCG/config.json" "$CLAUDE_BIN" <<'PY'
+import json, sys
+path, claude_bin = sys.argv[1], sys.argv[2]
+cfg = json.load(open(path))
+added = []
+def put(k, v):
+    if k not in cfg:
+        cfg[k] = v
+        added.append(k)
+put("claude_bin", claude_bin)
+put("trip_when_blind_above_pct", 90.0)
+put("poll", {"idle_sec": 600, "cold_sec": 300, "warm_sec": 120,
+             "hot_sec": 45, "tripped_sec": 300, "max_cache_age_sec": 1800})
+json.dump(cfg, open(path, "w"), indent=2)
+print("  config.json kept (yours)" + (f"; new keys added: {', '.join(added)}" if added else ""))
+PY
 fi
 
 # Never clobber a live paused state on re-setup.
