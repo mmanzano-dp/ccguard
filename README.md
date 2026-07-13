@@ -76,8 +76,31 @@ Claude Code's own `/usage` command calls:
 
 This is the number you actually get billed against — not a token-count estimate
 from local transcripts. It is a plain GET, so **polling it costs zero tokens** and
-does not touch your limit. A 60s daemon (launchd / systemd / cron) is the backbone,
-and it works for headless runs, which is what matters overnight.
+does not touch your limit. A timer (launchd / systemd / cron) is the backbone, and
+it works for headless runs, which is what matters overnight.
+
+**But that endpoint is itself rate limited.** Hammering it every 60 seconds earns an
+HTTP 429 — and *a blind guard never trips*, which is the whole tool silently doing
+nothing at 3am. So ccguard polls in proportion to risk:
+
+| Situation | Poll every |
+| --- | --- |
+| Nothing running (usage cannot climb) | 10 min |
+| Running, well under the line | 5 min |
+| Within 15 points of the threshold | 2 min |
+| Within 5 points | 45 s |
+| Already paused (wall clock is the backstop) | 5 min |
+
+"Is anything running" is free: Claude Code writes a transcript line every turn, so a
+recent transcript mtime means it is burning. A 429 triggers exponential backoff and
+we keep using the last good reading.
+
+**And if we go blind anyway** — 429, token expiry, API outage — while Claude Code is
+actively burning *and* the last reading was already ≥ 90%, ccguard **pauses anyway**
+(`trip_when_blind_above_pct`). Doing nothing there is not the safe choice, it is the
+exact failure this tool exists to prevent. A false pause costs some idle time and
+lifts itself at the reset; a missed pause costs the overage *and* the job. Set it to
+`null` if you disagree.
 
 When you are in an interactive session there is a second, free feed: Claude Code
 hands its `statusLine` command a payload that already contains the live limits,

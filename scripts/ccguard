@@ -57,6 +57,22 @@ DEFAULTS = {
     "resume_below_pct": 80.0,
     # Extra seconds to wait past resets_at before resuming.
     "resume_buffer_sec": 90,
+    # If we lose the sensor while Claude Code is actively burning and the last
+    # reading was already at or above this, pause anyway. A false pause lifts
+    # itself at the reset; a missed pause costs the overage AND the job.
+    # Set to null to disable (then a blind guard simply does nothing).
+    "trip_when_blind_above_pct": 90.0,
+    # /api/oauth/usage is itself rate limited: polling it every 60s earns an
+    # HTTP 429, and a blind guard never trips. So poll in proportion to risk.
+    # The statusLine sensor keeps the cache warm for free, at no request cost.
+    "poll": {
+        "idle_sec": 600,           # nothing running: usage cannot climb
+        "cold_sec": 300,           # running, well under the line
+        "warm_sec": 120,           # within 15 points of the threshold
+        "hot_sec": 45,             # within 5 points: tight
+        "tripped_sec": 300,        # paused: the wall clock is the backstop
+        "max_cache_age_sec": 1800, # older than this and we call ourselves blind
+    },
     "resume": {
         # off    = just unpause, run nothing
         # notify = unpause + notify, leave the queue for you
@@ -276,9 +292,75 @@ def _parse_usage(payload: dict) -> dict:
     return out
 
 
+def _recent_activity(within_sec: int = 180) -> bool:
+    """Is Claude Code actually doing anything right now?
+
+    Free signal: Claude Code writes a transcript line for every turn. If nothing
+    has touched a transcript recently, usage CANNOT be climbing, so there is no
+    reason to spend a request on the (rate-limited) usage endpoint. This is what
+    lets us poll rarely when idle and tightly when it matters."""
+    newest = 0.0
+    try:
+        for p in (Path.home() / ".claude" / "projects").glob("*/*.jsonl"):
+            m = p.stat().st_mtime
+            if m > newest:
+                newest = m
+    except Exception:
+        return True  # unknown: assume active, poll normally
+    return (now() - newest) < within_sec
+
+
+def _poll_interval(cfg: dict, usage: dict | None, active: bool, tripped: bool) -> int:
+    """How stale may our reading be before we spend another request?
+
+    /api/oauth/usage is itself rate limited: polling it every 60s earns an
+    HTTP 429, and a blind guard never trips. So poll proportional to risk."""
+    p = cfg.get("poll", {})
+    if tripped:
+        # Nothing is burning; the wall clock is our resume backstop anyway.
+        return p.get("tripped_sec", 300)
+    if not active:
+        # Nothing running. Usage cannot climb. Just stay roughly current.
+        return p.get("idle_sec", 600)
+    pct = ((usage or {}).get("five_hour") or {}).get("used_pct", 0.0)
+    thresh = float(cfg.get("threshold_pct", 95.0))
+    if pct >= thresh - 5:
+        return p.get("hot_sec", 45)     # right at the line: tight
+    if pct >= thresh - 15:
+        return p.get("warm_sec", 120)
+    return p.get("cold_sec", 300)
+
+
+def _backoff_until() -> float:
+    return float(load_json(HOME / "backoff.json", {}).get("until", 0))
+
+
+def _note_429() -> None:
+    """Exponential backoff on 429, so one rate-limit does not cascade into a
+    tight retry loop that keeps us rate-limited."""
+    b = load_json(HOME / "backoff.json", {})
+    step = min(float(b.get("step", 0)) * 2 or 120, 1800)
+    try:
+        write_atomic(HOME / "backoff.json", {"until": now() + step, "step": step})
+    except Exception:
+        pass
+    log_throttled("http-429", f"sense: HTTP 429 from the usage endpoint; "
+                              f"backing off {int(step)}s and using the cached reading")
+
+
+def _clear_backoff() -> None:
+    try:
+        (HOME / "backoff.json").unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def fetch_usage() -> dict | None:
     """Authoritative: the same endpoint Claude Code's /usage command calls.
-    This is a plain GET. It consumes ZERO tokens and does not touch the limit."""
+    This is a plain GET. It consumes ZERO tokens and does not touch the limit.
+    It IS rate limited, though, so callers must respect the poll interval."""
+    if now() < _backoff_until():
+        return None
     tok = _oauth_token()
     if not tok:
         log_throttled("no-token", "sense: no oauth token available "
@@ -298,8 +380,11 @@ def fetch_usage() -> dict | None:
         with urllib.request.urlopen(req, timeout=15) as resp:
             body = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        log_throttled(f"http-{e.code}", f"sense: HTTP {e.code} from {USAGE_PATH} "
-                                        f"(guard is failing open)")
+        if e.code == 429:
+            _note_429()
+        else:
+            log_throttled(f"http-{e.code}", f"sense: HTTP {e.code} from {USAGE_PATH} "
+                                            f"(guard is failing open)")
         return None
     except Exception as e:
         log_throttled("fetch-err", f"sense: {type(e).__name__}: {e}")
@@ -308,24 +393,31 @@ def fetch_usage() -> dict | None:
     if not parsed:
         log(f"sense: unrecognized payload keys={list(body)[:8]}")
         return None
+    _clear_backoff()
     parsed["source"] = "api"
     parsed["fetched_at"] = now()
     return parsed
 
 
-def cached_usage(max_age_sec: int = 900) -> dict | None:
-    """Free fallback: the statusline wrapper writes live rate limits here,
-    harvested from response headers Claude Code already received."""
-    u = load_json(USAGE, None)
-    if not u:
-        return None
-    if now() - float(u.get("fetched_at", 0)) > max_age_sec:
-        return None
-    return u
+def read_usage(cfg: dict, tripped: bool = False) -> dict | None:
+    """Get a usage reading, spending an API request only when we need to.
 
+    The cache is kept warm for free by the statusLine sensor during interactive
+    sessions (it reads limits off response headers Claude Code already got), so
+    much of the time we do not have to spend a request at all."""
+    cached = load_json(USAGE, None)
+    interval = _poll_interval(cfg, cached, _recent_activity(), tripped)
+    age = now() - float((cached or {}).get("fetched_at", 0))
 
-def read_usage() -> dict | None:
-    return fetch_usage() or cached_usage()
+    if not cached or age >= interval:
+        fresh = fetch_usage()
+        if fresh:
+            return fresh
+
+    max_age = cfg.get("poll", {}).get("max_cache_age_sec", 1800)
+    if cached and (now() - float(cached.get("fetched_at", 0))) <= max_age:
+        return cached
+    return None
 
 
 # ------------------------------------------------------------------ actions
@@ -341,7 +433,13 @@ def _run_hook_script(path: str, env: dict) -> None:
         log(f"hook script failed ({path}): {e}")
 
 
-def do_trip(cfg: dict, limit: str, window: dict, usage: dict, forced: bool = False) -> None:
+def do_trip(cfg: dict, limit: str, window: dict, usage: dict, forced: bool = False,
+            reason: str = "threshold") -> None:
+    """reason: 'threshold' | 'forced' | 'blind'.
+
+    Each of these is a genuinely different event and the log must say which. A
+    forced or blind pause that logs itself as "93.0% >= 95.0%" is simply false,
+    and the log is the only thing you have at 3am."""
     # Never trip with a resets_at that is already in the past (or seconds away).
     # A stale reading can carry an expired reset time; without this floor we
     # would trip, immediately wall-clock resume, trip again on the same stale
@@ -354,19 +452,21 @@ def do_trip(cfg: dict, limit: str, window: dict, usage: dict, forced: bool = Fal
         "utilization_pct": window["used_pct"],
         "threshold_pct": cfg["threshold_pct"],
         "forced": forced,
+        "trip_reason": reason,
         "tripped_at": now(),
         "tripped_at_human": human(now()),
         "resets_at": resets_at,
         "resets_at_human": human(resets_at),
     }
     write_atomic(STATE, st)
-    # Log honestly. A forced trip that logs itself as "8.0% >= 95.0%" is a lie,
-    # and the log is the only thing you have at 3am.
-    if forced:
-        log(f"TRIP (forced, manual) {limit} at {window['used_pct']}%; "
+    if reason == "forced" or forced:
+        log(f"PAUSE (forced, manual) {limit} at {window['used_pct']}%; "
             f"resume at {human(resets_at)}")
+    elif reason == "blind":
+        log(f"PAUSE (blind, conservative) {limit}: last known {window['used_pct']}%, "
+            f"sensor is down and Claude Code is burning. Resume at {human(resets_at)}")
     else:
-        log(f"TRIP {limit} at {window['used_pct']}% >= {cfg['threshold_pct']}%; "
+        log(f"PAUSE {limit} at {window['used_pct']}% >= {cfg['threshold_pct']}%; "
             f"resume at {human(resets_at)}")
     notify(cfg, "ccguard: paused",
            f"{limit.replace('_',' ')} at {window['used_pct']:.0f}%. "
@@ -540,7 +640,7 @@ def rotate_logs() -> None:
 def tick(cfg: dict) -> None:
     rotate_logs()
     st = load_state()
-    usage = read_usage()
+    usage = read_usage(cfg, tripped=st.get("state") == "tripped")
 
     # Caching the reading is a nicety. It must NEVER be able to stop us from
     # resuming: an unhandled ENOSPC here (disk full at 3am, which is exactly when
@@ -608,8 +708,28 @@ def tick(cfg: dict) -> None:
     except Exception as e:
         log(f"tick: straggler drain failed: {e}")
 
-    # Fail open: no reading means no trip.
     if not usage:
+        # We are BLIND. Normally "no reading, no trip" is the right call.
+        #
+        # But there is one case where doing nothing is not the safe option, it is
+        # the exact 3am failure this tool exists to prevent: we have lost the
+        # sensor (429, token expiry, outage) WHILE Claude Code is actively burning,
+        # and the last thing we saw was already up against the line. Sitting on our
+        # hands there means sailing straight through the limit in silence.
+        #
+        # So: pause conservatively. This is safe to be wrong about. A false pause
+        # costs some idle time and lifts by itself at the reset (and the hooks
+        # self-expire regardless); a missed pause costs the overage AND the job.
+        blind_pct = cfg.get("trip_when_blind_above_pct")
+        last = load_json(USAGE, None)
+        w = (last or {}).get("five_hour") or {}
+        age = now() - float((last or {}).get("fetched_at", 0))
+        if (blind_pct and w.get("used_pct", 0) >= blind_pct
+                and age <= 3600 and _recent_activity()):
+            log(f"BLIND: no fresh reading, but Claude Code is active and the last "
+                f"reading ({int(age)}s ago) was {w['used_pct']}% >= "
+                f"trip_when_blind_above_pct={blind_pct}.")
+            do_trip(cfg, "five_hour", w, last or {}, reason="blind")
         return
 
     checks = [("five_hour", cfg.get("threshold_pct"))]
@@ -634,12 +754,13 @@ def tick(cfg: dict) -> None:
 
 def cmd_status(cfg, args) -> int:
     st = load_state()
-    usage = read_usage() if not args.no_fetch else cached_usage(10 ** 9)
+    tripped = st.get("state") == "tripped"
+    usage = (load_json(USAGE, None) if args.no_fetch
+             else read_usage(cfg, tripped=tripped))
     if args.json:
         print(json.dumps({"state": st, "usage": usage, "config": cfg}, indent=2, default=str))
         return 0
 
-    tripped = st.get("state") == "tripped"
     print(f"  ccguard   {'PAUSED' if tripped else 'armed'}")
     if not usage:
         print("  usage     unavailable (guard is failing open; nothing will be blocked)")
@@ -655,7 +776,12 @@ def cmd_status(cfg, args) -> int:
         reset = f"resets {human(w['resets_at'])}" if w.get("resets_at") else "reset unknown"
         flag = "  <-- OVER" if thresh and pct >= thresh else ""
         print(f"  {limit:<9} [{bar}] {pct:5.1f}%  (trip {thresh}%)  {reset}{flag}")
-    print(f"  source    {usage.get('source', 'cache')}")
+    age = int(now() - float(usage.get("fetched_at", 0)))
+    src = usage.get("source", "cache")
+    note = ""
+    if now() < _backoff_until():
+        note = f"  (rate-limit backoff {int(_backoff_until() - now())}s)"
+    print(f"  source    {src}, {age}s ago{note}")
     if tripped:
         print(f"  paused    since {st.get('tripped_at_human')}  ->  auto-resume {st.get('resets_at_human')}")
     q = len(QUEUE.read_text().splitlines()) if QUEUE.exists() else 0
@@ -677,9 +803,19 @@ def cmd_doctor(cfg, args) -> int:
     chk("config", CONFIG.is_file(), str(CONFIG))
     tok = _oauth_token()
     chk("oauth token readable", bool(tok), "(value never logged)" if tok else "cannot read credentials")
-    u = fetch_usage()
-    chk("usage endpoint", bool(u),
-        f"five_hour={u['five_hour']['used_pct']}%" if u and u.get("five_hour") else "no reading")
+
+    # Do NOT force a fetch here: the usage endpoint is rate limited, and a doctor
+    # run should not be able to earn you a 429. Report the reading we would act on.
+    u = read_usage(cfg)
+    if u:
+        age = int(now() - float(u.get("fetched_at", 0)))
+        chk("usage reading", True,
+            f"five_hour={u['five_hour']['used_pct']}% via {u.get('source','cache')} ({age}s ago)")
+    else:
+        chk("usage reading", False, "blind -- guard cannot trip; check the log")
+    if now() < _backoff_until():
+        print(f"  [--] rate-limit backoff active for "
+              f"{int(_backoff_until() - now())}s (using cached readings)")
 
     # The hooks (the PAUSE half) are provided by the plugin, not settings.json.
     settings = load_json(Path.home() / ".claude" / "settings.json", {})
@@ -753,10 +889,10 @@ def main() -> int:
     if args.cmd == "doctor":
         return cmd_doctor(cfg, args)
     if args.cmd == "trip":
-        u = read_usage() or {}
+        u = read_usage(cfg) or {}
         w = u.get("five_hour") or {"used_pct": cfg["threshold_pct"], "resets_at": now() + 300}
-        do_trip(cfg, "five_hour", w, u, forced=True)
-        print(f"tripped (forced). auto-resume {human(w.get('resets_at') or now() + 300)}")
+        do_trip(cfg, "five_hour", w, u, forced=True, reason="forced")
+        print(f"paused (forced). auto-resume {human(w.get('resets_at') or now() + 300)}")
         return 0
     if args.cmd == "resume":
         do_resume(cfg, load_state(), "manual")

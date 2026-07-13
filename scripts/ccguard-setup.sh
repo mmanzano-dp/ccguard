@@ -45,7 +45,16 @@ json.dump({
     "seven_day_threshold_pct": 98.0,
     "resume_below_pct": 80.0,
     "resume_buffer_sec": 90,
+    "trip_when_blind_above_pct": 90.0,
     "claude_bin": claude_bin,
+    "poll": {
+        "idle_sec": 600,
+        "cold_sec": 300,
+        "warm_sec": 120,
+        "hot_sec": 45,
+        "tripped_sec": 300,
+        "max_cache_age_sec": 1800,
+    },
     "resume": {
         "mode": "rerun",
         "claude_args": ["--dangerously-skip-permissions"],
