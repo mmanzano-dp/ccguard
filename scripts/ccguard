@@ -681,18 +681,33 @@ def cmd_doctor(cfg, args) -> int:
     chk("usage endpoint", bool(u),
         f"five_hour={u['five_hour']['used_pct']}%" if u and u.get("five_hour") else "no reading")
 
-    settings = Path.home() / ".claude" / "settings.json"
-    s = load_json(settings, {})
-    hooks = json.dumps(s.get("hooks", {}))
-    chk("PreToolUse hook installed", "ccguard-gate" in hooks)
-    chk("UserPromptSubmit hook installed", "ccguard-prompt" in hooks)
-    chk("statusLine sensor installed", "ccguard-statusline" in json.dumps(s.get("statusLine", {})))
+    # The hooks (the PAUSE half) are provided by the plugin, not settings.json.
+    settings = load_json(Path.home() / ".claude" / "settings.json", {})
+    enabled = json.dumps(settings.get("enabledPlugins", {}))
+    plugin_on = "ccguard" in enabled
+    chk("plugin enabled (provides the hooks)", plugin_on,
+        "" if plugin_on else "run /plugin install ccguard -- nothing will pause without it")
+
+    # A statusLine sensor is optional: it gives interactive sessions an instant
+    # usage feed. The daemon covers everything without it.
+    has_sl = "ccguard-statusline" in json.dumps(settings.get("statusLine", {}))
+    print(f"  [{'ok' if has_sl else '--'}] statusLine fast sensor"
+          f"{'' if has_sl else '  optional; /ccguard-setup --with-statusline'}")
+
     chk("halt recorder present", (HOME / "bin" / "ccguard-halt.py").is_file())
 
+    # The RESUME half. This is the piece that cannot live inside Claude Code.
     if platform.system() == "Darwin":
         r = subprocess.run(["launchctl", "list"], capture_output=True, text=True)
-        chk("daemon loaded (launchd)", "com.ccguard.daemon" in r.stdout,
+        chk("resume timer loaded (launchd)", "com.ccguard.daemon" in r.stdout,
             "" if "com.ccguard.daemon" in r.stdout else "nothing will auto-resume on time")
+    elif shutil.which("systemctl"):
+        r = subprocess.run(["systemctl", "--user", "is-active", "ccguard.timer"],
+                           capture_output=True, text=True)
+        chk("resume timer loaded (systemd)", r.stdout.strip() == "active")
+    else:
+        r = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+        chk("resume timer loaded (cron)", "ccguard tick" in r.stdout)
 
     st = load_state()
     tripped = st.get("state") == "tripped"

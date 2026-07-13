@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# ccguard setup: installs the resume timer. Run once, via /ccguard-setup.
+#
+# The plugin already gives you the hooks (they load from hooks/hooks.json, no
+# settings.json surgery). Those hooks are the PAUSE half, and they run inside
+# Claude Code.
+#
+# This installs the RESUME half, which cannot run inside Claude Code: the whole
+# job is to restart work at 4am when nothing is running, and a stopped process
+# cannot wake itself up. So a 60s system timer holds the clock. That is the only
+# thing living outside Claude Code, and all it does is read one number.
+#
+# Idempotent. Safe to re-run (and you SHOULD re-run it after updating the plugin).
+set -euo pipefail
+
+CCG="${CCGUARD_HOME:-$HOME/.ccguard}"
+PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+PLIST_ID="com.ccguard.daemon"
+PLIST="$HOME/Library/LaunchAgents/$PLIST_ID.plist"
+WANT_STATUSLINE="${1:-}"
+
+say() { printf '  %s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+echo "ccguard setup"
+command -v python3 >/dev/null || die "python3 not found"
+command -v claude  >/dev/null || die "claude not found on PATH"
+CLAUDE_BIN="$(command -v claude)"
+
+# --------------------------------------------------------- 1. daemon's own copy
+# The daemon runs from launchd/systemd, outside any Claude Code session, so it
+# cannot rely on the plugin being loaded or even installed. Give it its own copy.
+mkdir -p "$CCG/bin" "$CCG/logs"
+chmod 700 "$CCG" # queued prompts + full resume transcripts live here
+cp "$PLUGIN_ROOT/scripts/"ccguard* "$CCG/bin/"
+chmod +x "$CCG"/bin/*
+say "daemon scripts -> $CCG/bin"
+
+if [ ! -f "$CCG/config.json" ]; then
+  python3 - "$CCG/config.json" "$CLAUDE_BIN" <<'PY'
+import json, sys
+path, claude_bin = sys.argv[1], sys.argv[2]
+json.dump({
+    "threshold_pct": 95.0,
+    "seven_day_threshold_pct": 98.0,
+    "resume_below_pct": 80.0,
+    "resume_buffer_sec": 90,
+    "claude_bin": claude_bin,
+    "resume": {
+        "mode": "rerun",
+        "claude_args": ["--dangerously-skip-permissions"],
+        "rerun_entrypoints": ["sdk-cli", "sdk-py", "sdk-ts", "claude-code-github-action"],
+        "max_items": 25,
+        "stagger_sec": 20,
+        "max_attempts": 3,
+    },
+    "on_pause": "",
+    "on_resume": "",
+    "notify": True,
+}, open(path, "w"), indent=2)
+PY
+  chmod 600 "$CCG/config.json"
+  say "config.json written (pause at 95%)"
+else
+  say "config.json kept (yours)"
+fi
+
+# Never clobber a live paused state on re-setup.
+if [ ! -f "$CCG/state.json" ]; then
+  echo '{"state": "armed"}' > "$CCG/state.json"
+elif grep -q '"tripped"' "$CCG/state.json" 2>/dev/null; then
+  say "NOTE: ccguard is currently PAUSED; leaving that intact"
+fi
+
+# ---------------------------------------------------------------- 2. the timer
+OS="$(uname -s)"
+DAEMON_OK=0
+if [ "$OS" = "Darwin" ]; then
+  mkdir -p "$HOME/Library/LaunchAgents"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$PLIST_ID</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$CCG/bin/ccguard</string>
+    <string>tick</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>CCGUARD_HOME</key><string>$CCG</string>
+  </dict>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$CCG/logs/daemon.out</string>
+  <key>StandardErrorPath</key><string>$CCG/logs/daemon.err</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$PLIST_ID" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null \
+    || launchctl load -w "$PLIST" 2>/dev/null || true
+  sleep 1
+  launchctl list 2>/dev/null | grep -q "$PLIST_ID" && { DAEMON_OK=1; say "resume timer loaded (launchd, 60s)"; }
+elif command -v systemctl >/dev/null; then
+  mkdir -p "$HOME/.config/systemd/user"
+  printf '[Unit]\nDescription=ccguard tick\n[Service]\nType=oneshot\nEnvironment=CCGUARD_HOME=%s\nExecStart=%s/bin/ccguard tick\n' \
+    "$CCG" "$CCG" > "$HOME/.config/systemd/user/ccguard.service"
+  printf '[Unit]\nDescription=ccguard every 60s\n[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\nAccuracySec=10s\n[Install]\nWantedBy=timers.target\n' \
+    > "$HOME/.config/systemd/user/ccguard.timer"
+  systemctl --user daemon-reload
+  systemctl --user enable --now ccguard.timer
+  systemctl --user is-active --quiet ccguard.timer && { DAEMON_OK=1; say "resume timer enabled (systemd, 60s)"; }
+else
+  line="* * * * * CCGUARD_HOME=$CCG $CCG/bin/ccguard tick >/dev/null 2>&1"
+  ( crontab -l 2>/dev/null | grep -v 'ccguard tick'; echo "$line" ) | crontab -
+  crontab -l 2>/dev/null | grep -q 'ccguard tick' && { DAEMON_OK=1; say "resume timer installed (cron, 60s)"; }
+fi
+
+if [ "$DAEMON_OK" -ne 1 ]; then
+  echo
+  echo "  !! THE RESUME TIMER DID NOT LOAD."
+  echo "  !! ccguard will still pause you, but nothing will auto-resume on time."
+  echo "  !! (You cannot get locked out -- the hooks self-expire past the reset --"
+  echo "  !!  but resume will be late. Fix this before relying on it overnight.)"
+fi
+
+# ------------------------------------------- 3. optional statusLine fast sensor
+# Plugins cannot set statusLine (it is a settings key, not a hook event), so this
+# is the one piece that needs settings.json -- and it is strictly optional. It
+# gives interactive sessions a free, instant usage feed instead of waiting up to
+# 60s for the timer. The daemon is the backbone either way.
+if [ "$WANT_STATUSLINE" = "--with-statusline" ]; then
+  SETTINGS="$HOME/.claude/settings.json"
+  [ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
+  cp "$SETTINGS" "$SETTINGS.bak.$(date +%Y%m%d-%H%M%S)"
+  python3 - "$SETTINGS" "$CCG" <<'PY'
+import json, os, sys
+sp, ccg = sys.argv[1], sys.argv[2]
+s = json.load(open(sp))
+wrapped = os.path.join(ccg, "wrapped-statusline.json")
+sl = s.get("statusLine")
+if isinstance(sl, dict) and "ccguard-statusline" not in sl.get("command", ""):
+    json.dump(sl, open(wrapped, "w"))          # preserve theirs, whole
+    print(f"  wrapping your statusLine: {sl.get('command','')[:50]}")
+elif not isinstance(sl, dict) and os.path.exists(wrapped):
+    os.remove(wrapped)                          # do not resurrect a deleted one
+s["statusLine"] = {"type": "command",
+                   "command": f"bash {ccg}/bin/ccguard-statusline.sh", "padding": 0}
+json.dump(s, open(sp, "w"), indent=2)
+print("  statusLine sensor installed (settings.json backed up)")
+PY
+fi
+
+echo
+"$CCG/bin/ccguard" doctor || true

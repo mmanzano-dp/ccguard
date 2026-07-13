@@ -17,19 +17,47 @@ $ ccguard status
 
 ## Install
 
-```bash
-git clone https://github.com/<you>/ccguard && cd ccguard && ./install.sh
-export PATH="$PATH:$HOME/.ccguard/bin"     # add to your shell rc
+It is a Claude Code plugin. Unpack it somewhere, then from inside Claude Code:
+
+```
+/plugin marketplace add /path/to/ccguard
+/plugin install ccguard@ccguard
+/ccguard-setup
 ```
 
-Idempotent. Backs up `settings.json`. Wraps (never clobbers) an existing
-`statusLine`. `./uninstall.sh` puts everything back.
+The plugin carries its own hooks (`hooks/hooks.json`), so **your `settings.json` is
+never modified**. `/ccguard-setup` installs the one piece that cannot live inside
+Claude Code: a 60-second timer (see below).
+
+Then, any time:
+
+```
+/ccguard          # usage + guard state
+```
+
+To remove: `/plugin uninstall ccguard`, then `bash ~/.ccguard/bin/ccguard-teardown.sh`.
 
 ## Why this exists
 
 Claude Code has no built-in "stop before the limit and resume after." You find
 out you are out of quota when a job dies mid-flight, and whatever it was doing
 at 3am is simply gone.
+
+## What runs where
+
+Most of ccguard runs **inside Claude Code**, as hooks. One small piece cannot, and
+it is worth being clear about why.
+
+| Half | Where it runs | Why |
+| --- | --- | --- |
+| **Pause** (sense + block) | Inside Claude Code, as plugin hooks | Hooks are Claude Code's own extension point. They see every prompt and every tool call. |
+| **Resume** (the 60s timer) | Outside, as a launchd/systemd/cron job | Its job is to restart work at 4am **when nothing is running**. A stopped process cannot wake itself up. |
+
+There is no way to do the second one from inside Claude Code. Its own schedulers
+(`CronCreate`, `/loop`) are session-only, in-memory, fire only while the REPL is
+idle, and die with the session — and they would be blocked by our own guard anyway,
+which is the entire point. Something outside has to hold the clock. All it does is
+read one number every 60 seconds.
 
 ## How it works
 
@@ -179,19 +207,33 @@ Both receive `CCGUARD_EVENT`, `CCGUARD_LIMIT`, `CCGUARD_UTILIZATION`,
 
 ## Commands
 
+In Claude Code:
+
+```
+/ccguard                     usage + guard state
+/ccguard-setup               install the resume timer (once)
+/ccguard-setup --with-statusline    also add the free interactive sensor
+```
+
+From a shell (`~/.ccguard/bin/ccguard`):
+
 ```
 ccguard status          usage + guard state       ccguard doctor   verify the install
 ccguard trip            force a pause (holds until reset)
 ccguard resume          force resume now
 ccguard queue [list|clear|drain]
-ccguard tick            one daemon iteration (what launchd runs)
+ccguard tick            one timer iteration (what launchd runs)
 ```
 
 ## Limits, honestly
 
-- **`claude --bare` bypasses it.** `--bare` skips hooks by design. So does pointing
-  `--settings` at a config without ccguard's hooks. This guards your normal
-  workflow, not a determined adversary.
+- **`claude --bare` bypasses it.** `--bare` skips hooks by design. This guards your
+  normal workflow, not a determined adversary.
+- **The statusLine sensor is optional and needs `settings.json`.** Plugins cannot set
+  a status line (it is a settings key, not a hook event), so `/ccguard-setup` only
+  touches `settings.json` if you pass `--with-statusline` — and then it backs it up
+  and wraps any status line you already had rather than replacing it. Without it,
+  the 60s timer is your only sensor, which is fine: it was always the backbone.
 - **Trip latency is up to 60s** for headless runs (the daemon poll) and ~1 render
   for interactive. Lower `StartInterval` in the plist if you want tighter, but the
   5% headroom already covers a poll interval of burn.
