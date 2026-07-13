@@ -43,6 +43,29 @@ Claude Code has no built-in "stop before the limit and resume after." You find
 out you are out of quota when a job dies mid-flight, and whatever it was doing
 at 3am is simply gone.
 
+## What actually happens to you
+
+You do not run ccguard. It runs itself, in every Claude Code session, from the moment
+you install it. There is nothing to start and no session to attach it to.
+
+**While you are under the limit:** nothing. It is invisible.
+
+**The moment you cross 95%:** your prompt is refused (for zero tokens), and anything
+already running stops on its next tool call. You will see:
+
+> `ccguard: PAUSED at 95% ... It is QUEUED and will run automatically, in this same
+> conversation, when the window resets at 20:30. You do not need to do anything.`
+
+**When the window resets:** everything unblocks by itself, and **the prompt you were
+blocked on is replayed into the same conversation you typed it in.** If you typed
+something at 11pm and went to bed, you wake up to it done.
+
+**If you are still at the keyboard when it resets:** you just carry on typing. ccguard
+notices you picked it up yourself and cancels its own replay, so your work never runs
+twice.
+
+You never have to resubmit anything. That is the entire point.
+
 ## What runs where
 
 Most of ccguard runs **inside Claude Code**, as hooks. One small piece cannot, and
@@ -148,8 +171,12 @@ signal, so one failing does not strand you:
 
 Then it drains the queue, which holds two different kinds of thing:
 
-- **Prompts refused while paused** (cron jobs, scheduled runs). Relaunched in their
-  original working directory.
+- **Prompts refused while paused** — *including yours, typed at the keyboard.* Replayed
+  with `claude --resume <session>`, which appends to the same conversation, so the answer
+  lands where you asked the question instead of in a log file you never open. Interactive
+  replays wait a short grace period first and are **cancelled if you come back and drive
+  the session yourself** (your retype grows the transcript; that is how we know you are
+  there), so nothing ever runs twice.
 - **Sessions halted mid-flight by the gate.** This is the one that matters. A job
   that started at 60% and got stopped at 95% consumed its prompt hours ago, so
   queueing prompts alone would never bring it back — ccguard would have protected

@@ -35,6 +35,7 @@ CONFIG = HOME / "config.json"
 STATE = HOME / "state.json"
 USAGE = HOME / "usage.json"
 QUEUE = HOME / "queue.jsonl"
+PENDING = HOME / "pending.jsonl"
 LOGS = HOME / "logs"
 LOG = LOGS / "ccguard.log"
 
@@ -82,7 +83,17 @@ DEFAULTS = {
         # Which entrypoints to re-run. Interactive prompts are NOT re-run by
         # default: you were at the keyboard, you can retype. Headless jobs
         # (cron, launchd, SDK) are the ones that must survive the night.
-        "rerun_entrypoints": ["sdk-cli", "sdk-py", "sdk-ts", "claude-code-github-action"],
+        # EVERY entrypoint is replayed, interactive ("cli") included. If you type
+        # a prompt at 11pm and go to bed, you should wake up to it done -- being
+        # told to "resubmit after the window resets" is exactly the babysitting
+        # this tool exists to remove.
+        "rerun_entrypoints": ["cli", "sdk-cli", "sdk-py", "sdk-ts",
+                              "claude-code-github-action", "unknown"],
+        # ...but an interactive prompt waits this long first, and is CANCELLED if
+        # you come back and drive the session yourself in the meantime (your
+        # retype grows the transcript; that is how we know you are there).
+        # 0 disables the grace and replays immediately.
+        "interactive_grace_sec": 120,
         "max_items": 25,
         "stagger_sec": 20,
         # A job that cannot finish inside one 5h window would otherwise be
@@ -506,6 +517,57 @@ def do_resume(cfg: dict, st: dict, reason: str) -> None:
     notify(cfg, "ccguard: resumed", msg)
 
 
+INTERACTIVE = {"cli", "unknown"}
+
+
+def _transcript(item: dict) -> Path | None:
+    tp = item.get("transcript_path")
+    if tp and Path(tp).is_file():
+        return Path(tp)
+    sid = item.get("session_id")
+    if not sid:
+        return None
+    try:
+        return next((Path.home() / ".claude" / "projects").glob(f"*/{sid}.jsonl"), None)
+    except Exception:
+        return None
+
+
+def _mtime(p: Path | None) -> float:
+    try:
+        return p.stat().st_mtime if p else 0.0
+    except Exception:
+        return 0.0
+
+
+def _resumable(cwd: str, sid: str | None) -> bool:
+    """Can `claude --resume <sid>` actually find this session from this cwd?
+
+    It resolves sessions relative to the PROJECT, and the project is the cwd
+    (encoded by replacing '/' with '-'). Launch from anywhere else and it dies
+    with "No conversation found with session ID" -- while we cheerfully log
+    "relaunched" and count it a success. That is worse than failing: the user's
+    prompt is gone and the log says it ran. Check first."""
+    if not sid or not cwd:
+        return False
+    enc = str(cwd).replace("/", "-")
+    return (Path.home() / ".claude" / "projects" / enc / f"{sid}.jsonl").is_file()
+
+
+def _dedupe(items: list) -> list:
+    """A blocked user hits enter more than once. Every attempt queues an entry,
+    and replaying all of them would run their work N times. Keep the LAST prompt
+    per session; keep every halted-session entry (already deduped by marker)."""
+    out, last_prompt = [], {}
+    for it in items:
+        if it.get("kind") == "resume_session":
+            out.append(it)
+            continue
+        key = it.get("session_id") or f"anon-{len(out)}"
+        last_prompt[key] = it
+    return out + list(last_prompt.values())
+
+
 def drain_queue(cfg: dict) -> int:
     """Re-launch work that was blocked while paused. Detached, logged."""
     rc = cfg.get("resume", {})
@@ -524,6 +586,7 @@ def drain_queue(cfg: dict) -> int:
 
     if not items:
         return 0
+    items = _dedupe(items)
 
     # mode=notify promises to LEAVE the queue for you. Archiving it here would
     # break that promise and hide the jobs in logs/ where nothing looks.
@@ -542,10 +605,11 @@ def drain_queue(cfg: dict) -> int:
 
     max_attempts = rc.get("max_attempts", 3)
 
-    eligible, skipped_interactive, exhausted = [], 0, 0
+    eligible, deferred, skipped, exhausted = [], [], 0, 0
+    grace = rc.get("interactive_grace_sec", 120)
     for i in items:
         if i.get("entrypoint", "unknown") not in rc.get("rerun_entrypoints", []):
-            skipped_interactive += 1
+            skipped += 1
             continue
         # A job too big to finish inside one 5h window would otherwise ping-pong
         # forever: run -> 95% -> blocked -> requeued -> run -> ... never finishing,
@@ -553,72 +617,168 @@ def drain_queue(cfg: dict) -> int:
         if int(i.get("attempts", 0)) >= max_attempts:
             exhausted += 1
             continue
+        # An interactive prompt gets a short grace before we replay it.
+        #
+        # A BLOCKED prompt writes nothing to the transcript, so at this instant we
+        # cannot tell a user asleep in bed from one sitting there hammering enter.
+        # But now that we have unpaused, a user who IS there will retype and that
+        # WILL grow the transcript. So snapshot the mtime, wait, and cancel the
+        # replay if it moved. Otherwise we double-run their work and fight their
+        # live REPL for the same transcript file.
+        if grace and i.get("entrypoint") in INTERACTIVE and i.get("session_id"):
+            i["fire_at"] = now() + grace
+            i["mtime_snapshot"] = _mtime(_transcript(i))
+            deferred.append(i)
+            continue
         eligible.append(i)
+
+    if deferred:
+        try:
+            with PENDING.open("a") as fh:
+                for d in deferred:
+                    fh.write(json.dumps(d) + "\n")
+            log(f"resume: {len(deferred)} interactive prompt(s) deferred {grace}s "
+                f"-- will replay unless you come back and pick it up yourself")
+        except Exception as e:
+            log(f"resume: could not defer interactive items: {e}")
 
     dropped_over_cap = max(0, len(eligible) - rc.get("max_items", 25))
     eligible = eligible[: rc.get("max_items", 25)]
 
-    if skipped_interactive:
-        log(f"resume: skipped {skipped_interactive} interactive item(s) "
-            f"(a human was at the keyboard; not auto-rerunning those)")
+    if skipped:
+        log(f"resume: skipped {skipped} item(s) whose entrypoint is not in "
+            f"rerun_entrypoints")
     if exhausted:
         log(f"resume: DROPPED {exhausted} item(s) that hit max_attempts="
             f"{max_attempts} -- they cannot finish inside one window. Needs a human.")
     if dropped_over_cap:
         log(f"resume: DROPPED {dropped_over_cap} item(s) over max_items cap")
 
-    # launchd/cron give us a minimal PATH, so which() is not trustworthy here.
-    # install.sh records the resolved path at install time.
-    claude = cfg.get("claude_bin") or shutil.which("claude") or "claude"
     launched = 0
     for i, item in enumerate(eligible):
-        cwd = item.get("cwd") or str(Path.home())
-        if not Path(cwd).is_dir():
-            log(f"resume: SKIPPED, cwd no longer exists: {cwd}")
-            continue
-
-        kind = item.get("kind", "prompt")
-        sid = item.get("session_id")
-        attempt = int(item.get("attempts", 0)) + 1
-        args = list(rc.get("claude_args", []))
-
-        if kind == "resume_session" and sid:
-            # Continue the halted conversation rather than re-running it from
-            # zero -- which would repeat any side effects it already performed.
-            args += ["--resume", str(sid)]
-            stdin_text = ("The ccguard usage-limit pause has lifted and the 5-hour window "
-                          "has reset. Continue exactly where you left off.")
-            label = f"resume session {str(sid)[:8]}"
-        else:
-            stdin_text = item.get("prompt", "").strip()
-            if not stdin_text:
-                continue
-            label = repr(stdin_text[:70])
-
-        # The prompt goes on STDIN, never as a positional arg. A queued prompt
-        # beginning with "-" (they can be machine-generated) would otherwise be
-        # parsed as a claude flag: a prompt of "--version" just prints a version
-        # and the job silently evaporates.
-        cmd = [claude, "-p", *args]
-        out = LOGS / f"resume-{int(now())}-{i}.log"
-        try:
-            with out.open("w") as fh:
-                p = subprocess.Popen(
-                    cmd, cwd=cwd, stdin=subprocess.PIPE,
-                    stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
-                    # Threaded through so that if this run is blocked again, the
-                    # hooks record attempt N+1 instead of starting the count over.
-                    env={**os.environ, "CCGUARD_ATTEMPT": str(attempt)},
-                )
-            p.stdin.write(stdin_text.encode())
-            p.stdin.close()
+        if _launch(cfg, item, i):
             launched += 1
-            log(f"resume: relaunched (attempt {attempt}/{max_attempts}) in {cwd}: "
-                f"{label} -> {out.name}")
             time.sleep(rc.get("stagger_sec", 20) if i < len(eligible) - 1 else 0)
-        except Exception as e:
-            log(f"resume: relaunch failed: {e}")
-    return launched
+    return launched + len(deferred)
+
+
+def _launch(cfg: dict, item: dict, idx: int = 0) -> bool:
+    """Replay one queued item, detached, output to a log. Returns True if launched."""
+    rc = cfg.get("resume", {})
+    max_attempts = rc.get("max_attempts", 3)
+    cwd = item.get("cwd") or str(Path.home())
+    if not Path(cwd).is_dir():
+        log(f"resume: SKIPPED, cwd no longer exists: {cwd}")
+        return False
+
+    kind = item.get("kind", "prompt")
+    sid = item.get("session_id")
+    attempt = int(item.get("attempts", 0)) + 1
+    args = list(rc.get("claude_args", []))
+
+    resumable = _resumable(cwd, sid)
+
+    if kind == "resume_session":
+        # Continue the halted conversation rather than re-running it from zero --
+        # which would repeat any side effects it already performed.
+        if not resumable:
+            # We have no prompt to fall back on here: the whole entry IS "continue
+            # that session". Say so loudly instead of pretending we ran it.
+            log(f"resume: CANNOT continue halted session {str(sid)[:8]} -- not "
+                f"resumable from {cwd} (moved or deleted?). This job needs a human.")
+            return False
+        args += ["--resume", str(sid)]
+        stdin_text = ("The ccguard usage-limit pause has lifted and the 5-hour window "
+                      "has reset. Continue exactly where you left off.")
+        label = f"halted session {str(sid)[:8]}"
+    else:
+        stdin_text = (item.get("prompt") or "").strip()
+        if not stdin_text:
+            return False
+        if resumable:
+            # Replay the prompt INTO THE CONVERSATION THE USER TYPED IT IN.
+            # Verified: `claude -p --resume <id>` appends to the same transcript.
+            # Without this the answer lands in an orphan log file the user never
+            # opens, which is not a resume, it is a receipt.
+            args += ["--resume", str(sid)]
+            label = f"prompt in session {str(sid)[:8]}: {stdin_text[:50]!r}"
+        else:
+            # Session is gone or the cwd moved. Still do the work -- a fresh run
+            # without the conversation history beats losing the prompt entirely.
+            if sid:
+                log(f"resume: session {str(sid)[:8]} not resumable from {cwd}; "
+                    f"running the prompt fresh instead (no prior context)")
+            label = f"fresh prompt: {stdin_text[:50]!r}"
+
+    # The prompt goes on STDIN, never as a positional arg. A queued prompt
+    # beginning with "-" (they can be machine-generated) would otherwise be parsed
+    # as a claude flag: a prompt of "--version" just prints a version and the job
+    # silently evaporates.
+    claude = cfg.get("claude_bin") or shutil.which("claude") or "claude"
+    out = LOGS / f"resume-{int(now())}-{idx}.log"
+    try:
+        LOGS.mkdir(parents=True, exist_ok=True)
+        with out.open("w") as fh:
+            p = subprocess.Popen(
+                [claude, "-p", *args], cwd=cwd, stdin=subprocess.PIPE,
+                stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
+                # Threaded through so that if this run is blocked again, the hooks
+                # record attempt N+1 instead of starting the count over.
+                env={**os.environ, "CCGUARD_ATTEMPT": str(attempt)},
+            )
+        p.stdin.write(stdin_text.encode())
+        p.stdin.close()
+        log(f"resume: relaunched (attempt {attempt}/{max_attempts}) in {cwd}: "
+            f"{label} -> {out.name}")
+        return True
+    except Exception as e:
+        log(f"resume: relaunch failed: {e}")
+        return False
+
+
+def process_pending(cfg: dict) -> None:
+    """Fire (or cancel) interactive replays whose grace period has elapsed.
+
+    Cancel if the user came back and drove the session themselves -- their retype
+    grows the transcript, which is the only honest signal that they are present."""
+    if not PENDING.exists():
+        return
+    keep, fire = [], []
+    for line in PENDING.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except Exception:
+            continue
+        if now() < float(item.get("fire_at", 0)):
+            keep.append(item)
+        else:
+            fire.append(item)
+    if not fire:
+        return
+    # Rewrite the file BEFORE launching, so a crash mid-fire cannot replay twice.
+    try:
+        if keep:
+            tmp = PENDING.with_suffix(f".tmp.{os.getpid()}")
+            tmp.write_text("".join(json.dumps(k) + "\n" for k in keep))
+            os.replace(tmp, PENDING)
+        else:
+            PENDING.unlink(missing_ok=True)
+    except Exception as e:
+        log(f"resume: could not rewrite pending file: {e}")
+        return  # do not fire; a stale pending file would replay forever
+
+    for i, item in enumerate(fire):
+        if _mtime(_transcript(item)) > float(item.get("mtime_snapshot", 0)):
+            log(f"resume: CANCELLED replay for session "
+                f"{str(item.get('session_id'))[:8]} -- you came back and picked it "
+                f"up yourself, so replaying would run it twice")
+            continue
+        if _launch(cfg, item, 100 + i):
+            notify(cfg, "ccguard: replaying your prompt",
+                   "The window reset. Running the prompt you were blocked on, "
+                   "in the same conversation.")
 
 
 # --------------------------------------------------------------------- tick
@@ -696,6 +856,12 @@ def tick(cfg: dict) -> None:
         return
 
     # --- armed ---
+
+    # Fire (or cancel) interactive replays whose grace period has now elapsed.
+    try:
+        process_pending(cfg)
+    except Exception as e:
+        log(f"tick: pending replay failed: {e}")
 
     # A hook can append to the queue in the millisecond window between us reading
     # it and us writing the armed state. Sweep up anything left behind, or that
@@ -901,7 +1067,8 @@ def main() -> int:
     if args.cmd == "queue":
         if args.action == "clear":
             QUEUE.unlink(missing_ok=True)
-            print("queue cleared.")
+            PENDING.unlink(missing_ok=True)
+            print("queue cleared (nothing will be replayed).")
         elif args.action == "drain":
             # Draining while paused relaunches jobs straight back into the gate,
             # which blocks them and increments attempts. Three of those and the
@@ -914,23 +1081,32 @@ def main() -> int:
                 return 1
             print(f"relaunched {drain_queue(cfg)} job(s).")
         else:
-            if not QUEUE.exists():
-                print("queue empty.")
-                return 0
-            for line in QUEUE.read_text().splitlines():
-                try:
-                    d = json.loads(line)
-                except Exception:
+            shown = 0
+            for label, path in (("waiting for reset", QUEUE), ("about to replay", PENDING)):
+                if not path.exists():
                     continue
-                if d.get("kind") == "resume_session":
-                    what = (f"halted session {str(d.get('session_id'))[:8]} "
-                            f"-- will CONTINUE where it stopped")
-                else:
-                    what = repr(d.get("prompt", "")[:90])
-                att = d.get("attempts", 0)
-                suffix = f"  (attempt {att + 1})" if att else ""
-                print(f"  [{d.get('entrypoint','?'):<8}] {d.get('cwd','?')}{suffix}\n"
-                      f"      {what}")
+                for line in path.read_text().splitlines():
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    shown += 1
+                    sid = str(d.get("session_id") or "")[:8]
+                    if d.get("kind") == "resume_session":
+                        what = f"halted session {sid} -- will CONTINUE where it stopped"
+                    else:
+                        where = f" -> replays in session {sid}" if sid else ""
+                        what = repr(d.get("prompt", "")[:80]) + where
+                    att = d.get("attempts", 0)
+                    extra = f"  (attempt {att + 1})" if att else ""
+                    when = ""
+                    if d.get("fire_at"):
+                        secs = int(float(d["fire_at"]) - now())
+                        when = f"  [replays in {max(0, secs)}s unless you pick it up]"
+                    print(f"  [{label}] [{d.get('entrypoint','?')}] "
+                          f"{d.get('cwd','?')}{extra}{when}\n      {what}")
+            if not shown:
+                print("queue empty.")
         return 0
     p.print_help()
     return 1

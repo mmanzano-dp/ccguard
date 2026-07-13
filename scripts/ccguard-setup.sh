@@ -58,7 +58,9 @@ json.dump({
     "resume": {
         "mode": "rerun",
         "claude_args": ["--dangerously-skip-permissions"],
-        "rerun_entrypoints": ["sdk-cli", "sdk-py", "sdk-ts", "claude-code-github-action"],
+        "rerun_entrypoints": ["cli", "sdk-cli", "sdk-py", "sdk-ts",
+                              "claude-code-github-action", "unknown"],
+        "interactive_grace_sec": 120,
         "max_items": 25,
         "stagger_sec": 20,
         "max_attempts": 3,
@@ -87,6 +89,15 @@ put("claude_bin", claude_bin)
 put("trip_when_blind_above_pct", 90.0)
 put("poll", {"idle_sec": 600, "cold_sec": 300, "warm_sec": 120,
              "hot_sec": 45, "tripped_sec": 300, "max_cache_age_sec": 1800})
+# v1.2: interactive prompts are replayed too. Upgrade an existing config in
+# place, or a user who installed v1.1 keeps being told to "resubmit".
+r = cfg.setdefault("resume", {})
+eps = r.setdefault("rerun_entrypoints", [])
+for ep in ("cli", "unknown"):
+    if ep not in eps:
+        eps.append(ep); added.append(f"resume.rerun_entrypoints+={ep}")
+if "interactive_grace_sec" not in r:
+    r["interactive_grace_sec"] = 120; added.append("resume.interactive_grace_sec")
 json.dump(cfg, open(path, "w"), indent=2)
 print("  config.json kept (yours)" + (f"; new keys added: {', '.join(added)}" if added else ""))
 PY

@@ -57,14 +57,19 @@ if expiry is None or time.time() > expiry + GRACE_SEC:
 prompt = (payload.get("prompt") or "").strip()
 entrypoint = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "unknown")
 
-# Only unattended entrypoints are auto-rerun at reset (a human at the keyboard
-# can retype). Tell the truth about which case this is -- promising an
-# interactive user that their prompt "will run automatically" is a lie.
-UNATTENDED = {"sdk-cli", "sdk-py", "sdk-ts", "claude-code-github-action"}
-will_rerun = entrypoint in UNATTENDED
-
+# EVERY blocked prompt is queued, interactive included.
+#
+# v1.1 only queued unattended entrypoints, on the reasoning that "a human at the
+# keyboard can retype". That was wrong, and a real user caught it: they were told
+# to "resubmit after the window resets", which is exactly the babysitting the
+# tool exists to eliminate, and it contradicted the promise on the tin. If you
+# type a prompt at 11pm and go to bed, you should wake up to it done.
+#
+# Because we capture session_id, resume replays the prompt with
+# `claude --resume <id>` -- verified to APPEND to the same conversation, so the
+# work lands in the session you typed it in, not in some orphan log file.
 queued = False
-if prompt and will_rerun:
+if prompt:
     try:
         HOME.mkdir(parents=True, exist_ok=True)
         fd = os.open(HOME / "queue.jsonl",
@@ -75,6 +80,7 @@ if prompt and will_rerun:
                 "kind": "prompt",
                 "cwd": payload.get("cwd") or os.getcwd(),
                 "session_id": payload.get("session_id"),
+                "transcript_path": payload.get("transcript_path"),
                 "entrypoint": entrypoint,
                 # Set by the daemon when IT relaunched us. Carries the retry
                 # count across pause/resume cycles so a job that can never fit
@@ -89,15 +95,16 @@ if prompt and will_rerun:
 reset = state.get("resets_at_human", "the next window reset")
 pct = state.get("utilization_pct", "?")
 
-tail = ("It has been queued and will run automatically when the window resets at "
-        f"{reset}. No action is needed."
+tail = (f"It is QUEUED and will run automatically, in this same conversation, when "
+        f"the window resets at {reset}. You do not need to do anything or resubmit. "
+        f"(To cancel it: ccguard queue clear)"
         if queued else
-        f"Nothing was lost -- just resubmit after the window resets at {reset}.")
+        f"The window resets at {reset} and everything unblocks then, on its own.")
 
 print(json.dumps({
     "decision": "block",
     "reason": (
-        f"ccguard: PAUSED. The Claude 5-hour usage window is at {pct}% "
+        f"ccguard: PAUSED at {pct}% of the Claude 5-hour usage window "
         f"(threshold {state.get('threshold_pct')}%). This prompt was not sent to the "
         f"model and cost zero tokens. {tail}"
     ),
