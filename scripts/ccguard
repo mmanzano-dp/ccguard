@@ -36,6 +36,8 @@ STATE = HOME / "state.json"
 USAGE = HOME / "usage.json"
 QUEUE = HOME / "queue.jsonl"
 PENDING = HOME / "pending.jsonl"
+UNPLACED = HOME / "unplaced.jsonl"
+CONTINUES = HOME / "continues.jsonl"
 LOGS = HOME / "logs"
 LOG = LOGS / "ccguard.log"
 
@@ -83,7 +85,22 @@ DEFAULTS = {
         # off    = just unpause, run nothing
         # notify = unpause + notify, leave the queue for you
         # rerun  = unpause + re-run queued work headlessly (full autonomy)
+        # herdr  = unpause + continue each halted session IN ITS OWN PANE: types
+        #          the continue (or your blocked prompt) into the live session
+        #          herdr shows for it, so the work carries on where you can see
+        #          it, with no second headless process on the same transcript.
+        #          Sessions herdr cannot see go to herdr_fallback.
         "mode": "rerun",
+        # herdr mode only: where herdr is (empty = look on PATH and the usual
+        # Homebrew and ~/.local/bin places, since launchd's PATH is short).
+        "herdr_bin": "",
+        # herdr mode only: what to do with a queued session herdr cannot see
+        # (not in a pane, pane closed, herdr down). notify = keep it in
+        # unplaced.jsonl and tell you; rerun = replay it headlessly as rerun does.
+        "herdr_fallback": "notify",
+        # herdr mode only: never type into a session queued longer ago than
+        # this. An old entry is a session you have long since moved on from.
+        "max_age_hours": 12,
         "claude_args": ["--dangerously-skip-permissions"],
         # Which entrypoints to re-run. Interactive prompts are NOT re-run by
         # default: you were at the keyboard, you can retype. Headless jobs
@@ -164,6 +181,19 @@ def load_json(path: Path, fallback):
         return json.loads(path.read_text())
     except Exception:
         return fallback
+
+
+def load_jsonl(path: Path) -> list:
+    out = []
+    try:
+        for line in path.read_text().splitlines():
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
 
 
 def load_config() -> dict:
@@ -517,6 +547,9 @@ def do_resume(cfg: dict, st: dict, reason: str) -> None:
     elif mode == "notify":
         msg = f"Usage window rolled. {n} job(s) waiting in the queue for you." if n else \
               "Usage window rolled. Activity unblocked."
+    elif mode == "herdr":
+        msg = f"Usage window rolled. {n} session(s) continued in their herdr panes." if n \
+              else "Usage window rolled. Activity unblocked."
     else:
         msg = "Usage window rolled. Activity unblocked."
     notify(cfg, "ccguard: resumed", msg)
@@ -608,6 +641,9 @@ def drain_queue(cfg: dict) -> int:
         log(f"resume: discarded {len(items)} queued item(s) (mode=off)")
         return 0
 
+    if mode == "herdr":
+        return _drain_herdr(cfg, items)
+
     max_attempts = rc.get("max_attempts", 3)
 
     eligible, deferred, skipped, exhausted = [], [], 0, 0
@@ -665,6 +701,158 @@ def drain_queue(cfg: dict) -> int:
             launched += 1
             time.sleep(rc.get("stagger_sec", 20) if i < len(eligible) - 1 else 0)
     return launched + len(deferred)
+
+
+# ------------------------------------------------------------ herdr resume
+
+# What a halted session is told when its window rolls. A blocked PROMPT is
+# typed back as the prompt itself: Claude never saw it, so it must arrive.
+CONTINUE_TEXT = ("Your usage window has reset (ccguard paused this session until it "
+                 "rolled). Continue exactly where you left off.")
+# A halt or a refused prompt makes Claude Code write a line or two to the
+# transcript right away. Anything later than this after the queue entry means
+# someone drove the session since, and typing into it would run work twice.
+PICKED_UP_SLACK_SEC = 120
+
+
+def _herdr_bin(cfg: dict) -> str | None:
+    """launchd and systemd timers run with a short PATH, so look in the usual
+    install places too, not only on PATH."""
+    named = (cfg.get("resume", {}) or {}).get("herdr_bin")
+    if named:
+        return named if Path(named).is_file() else None
+    for p in (shutil.which("herdr"), "/opt/homebrew/bin/herdr", "/usr/local/bin/herdr",
+              str(Path.home() / ".local" / "bin" / "herdr"),
+              "/home/linuxbrew/.linuxbrew/bin/herdr"):
+        if p and Path(p).is_file():
+            return p
+    return None
+
+
+def _herdr_call(cfg: dict, args: list, timeout: int = 30) -> tuple[dict | None, str]:
+    """Run herdr and read its JSON reply. herdr exits 0 even on a refusal and
+    says so in {"error": {"code": ...}}, so the reply decides, not the exit code.
+    Returns (result, "") or (None, why)."""
+    hb = _herdr_bin(cfg)
+    if not hb:
+        return None, "herdr not found"
+    try:
+        r = subprocess.run([hb, *args], capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        return None, type(e).__name__
+    try:
+        reply = json.loads(r.stdout)
+    except Exception:
+        return None, f"unreadable reply (rc={r.returncode})"
+    if reply.get("error"):
+        return None, str((reply["error"] or {}).get("code") or "error")
+    return reply.get("result") or {}, ""
+
+
+def _herdr_panes(cfg: dict) -> dict | None:
+    """session_id -> {"pane", "status"} for every Claude session herdr shows on
+    this machine. None when herdr is missing or not answering (that is not the
+    same as "no panes": the caller must not read it as every session gone)."""
+    result, why = _herdr_call(cfg, ["agent", "list"], timeout=20)
+    if result is None:
+        log_throttled("herdr-list", f"resume: cannot list herdr agents: {why}")
+        return None
+    panes = {}
+    for a in result.get("agents") or []:
+        sess = a.get("agent_session") or {}
+        if a.get("agent") == "claude" and sess.get("value") and a.get("pane_id"):
+            panes[sess["value"]] = {"pane": a["pane_id"],
+                                    "status": a.get("agent_status") or "unknown"}
+    return panes
+
+
+def _herdr_type(cfg: dict, pane: str, text: str) -> tuple[bool, str]:
+    """Type text into a pane and press Enter. herdr reads a leading "-" as an
+    option even after "--", so such text gets a leading space (harmless to
+    Claude). herdr itself refuses a pane sitting at a dialog (agent_blocked)."""
+    if text.startswith("-"):
+        text = " " + text
+    result, why = _herdr_call(cfg, ["agent", "prompt", pane, text])
+    return (result is not None), why
+
+
+def _record_continue(entry: dict) -> None:
+    try:
+        fd = os.open(CONTINUES, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except Exception as e:
+        log(f"resume: could not record continue: {e}")
+
+
+def _drain_herdr(cfg: dict, items: list) -> int:
+    """Continue each queued session in its own herdr pane. The queue was already
+    archived by the caller, so nothing here can run twice. Returns how many
+    sessions were continued."""
+    rc = cfg.get("resume", {})
+    max_age = float(rc.get("max_age_hours", 12)) * 3600
+    panes = _herdr_panes(cfg)
+    continued, unplaced = 0, []
+
+    for it in items:
+        sid = it.get("session_id") or ""
+        tag = sid[:8] or "(no session id)"
+        queued_at = float(it.get("ts") or 0)
+        if now() - queued_at > max_age:
+            log(f"resume: not continuing {tag}: queued {(now() - queued_at) / 3600:.1f}h "
+                f"ago, past max_age_hours")
+            unplaced.append({**it, "unplaced_reason": "too old"})
+            continue
+        p = panes.get(sid) if (panes and sid) else None
+        if not p:
+            unplaced.append({**it, "unplaced_reason":
+                             "herdr unavailable" if panes is None else "no herdr pane"})
+            continue
+        if _mtime(_transcript(it)) > queued_at + PICKED_UP_SLACK_SEC:
+            log(f"resume: {tag} moved since it was queued; you picked it up, "
+                f"so not typing into pane {p['pane']}")
+            continue
+        if p["status"] not in ("idle", "done"):
+            log(f"resume: {tag} in pane {p['pane']} is {p['status']}; not typing into it")
+            continue
+        text = (CONTINUE_TEXT if it.get("kind") == "resume_session"
+                else (it.get("prompt") or "").strip())
+        if not text:
+            continue
+        ok, why = _herdr_type(cfg, p["pane"], text)
+        _record_continue({"at": now(), "at_human": human(now()), "session_id": sid,
+                          "pane": p["pane"], "kind": it.get("kind", "prompt"),
+                          "ok": ok, "why": why})
+        if ok:
+            continued += 1
+            log(f"resume: continued {tag} in herdr pane {p['pane']} "
+                f"({'continue' if it.get('kind') == 'resume_session' else 'your prompt'})")
+        else:
+            log(f"resume: herdr would not take {tag} in pane {p['pane']}: {why}")
+            unplaced.append({**it, "unplaced_reason": f"herdr refused: {why}"})
+
+    if unplaced:
+        fallback = rc.get("herdr_fallback", "notify")
+        if fallback == "rerun":
+            fresh = [u for u in unplaced if u.get("unplaced_reason") != "too old"]
+            for i, u in enumerate(fresh):
+                if _launch(cfg, u, 200 + i):
+                    continued += 1
+                    time.sleep(rc.get("stagger_sec", 20) if i < len(fresh) - 1 else 0)
+            unplaced = [u for u in unplaced if u.get("unplaced_reason") == "too old"]
+        if unplaced:
+            try:
+                fd = os.open(UNPLACED, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a") as fh:
+                    for u in unplaced:
+                        fh.write(json.dumps(u) + "\n")
+            except Exception as e:
+                log(f"resume: could not save unplaced items: {e}")
+            log(f"resume: {len(unplaced)} session(s) not continued (kept in {UNPLACED.name})")
+            notify(cfg, "ccguard: sessions to pick up",
+                   f"{len(unplaced)} paused session(s) were not in a herdr pane. "
+                   f"`ccguard status` lists them.")
+    return continued
 
 
 def _launch(cfg: dict, item: dict, idx: int = 0) -> bool:
@@ -903,8 +1091,11 @@ def tick(cfg: dict) -> None:
     # A hook can append to the queue in the millisecond window between us reading
     # it and us writing the armed state. Sweep up anything left behind, or that
     # job sits in the queue until some future resume that may never come.
+    # notify mode keeps the queue on purpose, so there is nothing to sweep: going
+    # through it here would just log "left for you" every minute, forever.
     try:
-        if QUEUE.exists() and QUEUE.stat().st_size > 0:
+        if (cfg.get("resume", {}).get("mode", "rerun") != "notify"
+                and QUEUE.exists() and QUEUE.stat().st_size > 0):
             n = drain_queue(cfg)
             if n:
                 log(f"tick: drained {n} straggler(s) queued during the resume race")
@@ -1002,6 +1193,13 @@ def cmd_status(cfg, args) -> int:
     q = len(QUEUE.read_text().splitlines()) if QUEUE.exists() else 0
     if q:
         print(f"  queued    {q} job(s) waiting for reset")
+    unplaced = load_jsonl(UNPLACED)
+    if unplaced:
+        print(f"  unplaced  {len(unplaced)} paused session(s) herdr could not continue "
+              f"({UNPLACED}):")
+        for u in unplaced[-5:]:
+            print(f"            {str(u.get('session_id'))[:8]}  {u.get('cwd')}  "
+                  f"[{u.get('unplaced_reason')}]")
     return 0
 
 

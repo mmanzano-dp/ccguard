@@ -265,12 +265,15 @@ any overage. If ccguard breaks, it gets out of the way.
   "resume_buffer_sec": 90,        // wait this long past resets_at
 
   "resume": {
-    "mode": "rerun",              // rerun | notify | off
+    "mode": "rerun",              // rerun | notify | herdr | off
     "claude_args": ["--dangerously-skip-permissions"],
     "rerun_entrypoints": ["sdk-cli", "sdk-py", "sdk-ts"],
     "max_items": 25,
     "stagger_sec": 20,
-    "max_attempts": 3
+    "max_attempts": 3,
+    "herdr_bin": "",              // herdr mode: path to herdr (empty = find it)
+    "herdr_fallback": "notify",   // herdr mode: notify | rerun for sessions with no pane
+    "max_age_hours": 12           // herdr mode: never type into an older entry
   },
 
   "on_pause":  "",                // your script: stop workers, LaunchAgents, ...
@@ -288,6 +291,33 @@ you decide in the morning.
 **Interactive prompts are not auto-rerun.** If you were at the keyboard when the
 guard tripped, you can retype. Only unattended entrypoints (`sdk-cli`, cron,
 LaunchAgents, SDK) are restarted — those are the ones that must survive the night.
+
+### `"mode": "herdr"`: continue sessions in their own panes
+
+If you run Claude Code inside [herdr](https://herdr.dev) panes, herdr mode
+continues each paused session **in the live session itself**, not as a second
+headless `claude -p --resume` next to it. At the reset ccguard asks herdr which
+pane holds each queued session (`herdr agent list`). Then it types Claude Code a
+continue line, or for a refused prompt, the prompt you typed. That way you see the
+work carry on in the pane where you left it.
+
+It leaves a session alone when:
+
+- its pane is busy or at a dialog (herdr reports `working` or `blocked`)
+- its transcript moved more than 2 minutes after it was queued, so someone
+  already picked it up
+- it was queued more than `max_age_hours` ago
+
+Sessions herdr cannot see (no pane, pane closed, herdr down) go to
+`herdr_fallback`. With `notify`, the default, they're kept in
+`~/.ccguard/unplaced.jsonl` and listed by `ccguard status`. With `rerun`, they're
+replayed headlessly as rerun mode does. Every continue is recorded in
+`~/.ccguard/continues.jsonl`. The queue is archived before anything is typed, so
+a session is never continued twice.
+
+Not yet: switching to another Claude account when one is at its limit, which needs
+a second subscription. The approach that works is one `CLAUDE_CONFIG_DIR` per
+account, with settings shared and history bind-mounted.
 
 **`max_attempts`** stops a job that cannot fit inside one 5h window from
 ping-ponging forever (run → 95% → blocked → requeued → run → …). After 3 tries it
