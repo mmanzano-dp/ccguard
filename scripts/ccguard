@@ -730,9 +730,9 @@ def _herdr_bin(cfg: dict) -> str | None:
 
 
 def _herdr_call(cfg: dict, args: list, timeout: int = 30) -> tuple[dict | None, str]:
-    """Run herdr and read its JSON reply. herdr exits 0 even on a refusal and
-    says so in {"error": {"code": ...}}, so the reply decides, not the exit code.
-    Returns (result, "") or (None, why)."""
+    """Run herdr and read its JSON reply: a result on stdout, or a refusal as
+    {"error": {"code": ...}} on stderr with exit status 1. The reply decides;
+    the exit code alone does not say why. Returns (result, "") or (None, why)."""
     hb = _herdr_bin(cfg)
     if not hb:
         return None, "herdr not found"
@@ -740,10 +740,17 @@ def _herdr_call(cfg: dict, args: list, timeout: int = 30) -> tuple[dict | None, 
         r = subprocess.run([hb, *args], capture_output=True, text=True, timeout=timeout)
     except Exception as e:
         return None, type(e).__name__
-    try:
-        reply = json.loads(r.stdout)
-    except Exception:
+    reply = None
+    for stream in (r.stdout, r.stderr):
+        try:
+            reply = json.loads(stream)
+            break
+        except Exception:
+            continue
+    if not isinstance(reply, dict):
         return None, f"unreadable reply (rc={r.returncode})"
+    if r.returncode != 0 and not reply.get("error"):
+        return None, f"rc={r.returncode}"
     if reply.get("error"):
         return None, str((reply["error"] or {}).get("code") or "error")
     return reply.get("result") or {}, ""
@@ -1225,10 +1232,19 @@ def cmd_doctor(cfg, args) -> int:
     u = read_usage(cfg)
     if u:
         age = int(now() - float(u.get("fetched_at", 0)))
+        # A reading can carry only some windows: the statusLine payload sometimes
+        # has the weekly window and no 5-hour one. Show what is there.
+        windows = ", ".join(f"{k}={(u.get(k) or {}).get('used_pct')}%"
+                            for k in ("five_hour", "seven_day") if u.get(k)) or "no windows"
         chk("usage reading", True,
-            f"five_hour={u['five_hour']['used_pct']}% via {u.get('source','cache')} ({age}s ago)")
+            f"{windows} via {u.get('source','cache')} ({age}s ago)")
     else:
         chk("usage reading", False, "blind -- guard cannot trip; check the log")
+    if cfg.get("resume", {}).get("mode") == "herdr":
+        panes = _herdr_panes(cfg)
+        chk("herdr resume", panes is not None,
+            f"{_herdr_bin(cfg)}: {len(panes)} Claude session(s) in panes" if panes is not None
+            else "herdr not answering: paused sessions would go to herdr_fallback")
     if now() < _backoff_until():
         print(f"  [--] rate-limit backoff active for "
               f"{int(_backoff_until() - now())}s (using cached readings)")
